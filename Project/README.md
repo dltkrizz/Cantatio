@@ -10,8 +10,9 @@ Both entry points show a themed startup splash while the main window initializes
 then reveal the workspace automatically. The startup splash is separate from the
 score-import loading screen.
 
-In the editor, open a score and click **Match music** to show matching controls
-above the sheet. Start a live match or choose a performance file. A pointer marks
+In the editor, open a score and click **Match music** to open the controls beside
+the sidebar button. Close the panel to keep following the score, then click
+**Match music** to reopen it. Start a live match or choose a performance file. A pointer marks
 the estimated position on the printed notes, and **Follow position** scrolls the
 sheet as you play. Use **Score view** to hide the controls and stop an active
 match. **Done** in Settings returns to the page you were using.
@@ -36,6 +37,13 @@ beams, rests, chords, ties and multiple voices. All pages appear in the scrollab
 sheet. MIDI is converted to written notation first; use MusicXML when you have it
 to preserve the original notation.
 Use the mouse wheel to scroll the sheet vertically, or **Shift+wheel** horizontally.
+Zoom with **Ctrl+wheel** or the right sidebar’s **−** and **+** buttons. Click the
+percentage to reset to 100%. Press **F11** to toggle fullscreen in the editor.
+Open **Piano** from the toolbar to play using the on-screen keys or your computer
+keyboard. To play a MIDI keyboard, select its port under **MIDI input**. Choose
+a tempo, press **Record**, play, then press **Stop recording**
+to engrave the take. **Save MusicXML** exports the recorded notes, chords, and
+rests. Recording snaps note timing to a sixteenth-note grid in 4/4.
 In the matching preview, the wheel scrolls time and **Shift+wheel** scrolls pitch.
 Manual scrolling switches off **Follow position**; re-enable it to follow the cursor.
 

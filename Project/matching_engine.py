@@ -2,6 +2,7 @@
 import math
 import multiprocessing as mp
 from pathlib import Path
+from queue import Empty
 import time
 
 SCORE_SUFFIXES = {".musicxml", ".xml", ".mxl", ".mid", ".midi"}
@@ -25,7 +26,7 @@ def validate_match(score, input_type, performance=None):
             raise ValueError(f"Choose a supported {input_type.upper()} performance file.")
 
 
-def load_notes(path):
+def load_score_part(path):
     import partitura
     from partitura.score import merge_parts
 
@@ -33,11 +34,67 @@ def load_notes(path):
         score = partitura.load_musicxml(str(path), ignore_invisible_objects=True, force_note_ids="keep")
     else:
         score = partitura.load_score(str(path))
-    notes = merge_parts(score.parts).note_array()
+    return merge_parts(score.parts)
+
+
+def load_notes(path):
+    notes = load_score_part(path).note_array()
     result = sorted((float(n["onset_beat"]), float(n["duration_beat"]), int(n["pitch"])) for n in notes)
     if not result:
         raise ValueError("This score contains no pitched notes to match.")
     return result
+
+
+def check_midi_notes(connection, score_file, performance_file=None, device_name_or_index=None):
+    from matchmaker.features.midi import PitchProcessor
+    from matchmaker.io.midi import MidiStream
+    from matchmaker.io.stream import STREAM_END
+
+    part = load_score_part(score_file)
+    chords = {}
+    for note in part.note_array():
+        chords.setdefault(float(note["onset_beat"]), set()).add(int(note["pitch"]))
+    if not chords:
+        raise ValueError("This score contains no pitched notes to match.")
+    onsets = sorted(chords)
+    beat_to_time, quarter_map = part.inv_beat_map, part.quarter_map
+    origin = quarter_map(part.first_point.t)
+    stream = MidiStream(processor=PitchProcessor(return_pitch_list=True, piano_range=False),
+                        file_path=performance_file, port=device_name_or_index)
+    connection.send(("status", "Matching file..." if performance_file else "Listening for MIDI input..."))
+    index, heard = 0, set()
+    playback_start = last_beat = None
+    with stream:
+        while index < len(onsets):
+            try:
+                event = stream.queue.get(timeout=1)
+            except Empty:
+                if not stream.is_alive():
+                    raise ValueError("The MIDI input stopped unexpectedly.")
+                continue
+            if event is STREAM_END:
+                break
+            if event is None:
+                continue
+            pitches, performance_time = event
+            if performance_file:
+                now = time.monotonic()
+                if playback_start is None:
+                    playback_start = now - performance_time
+                time.sleep(max(0, playback_start + performance_time - now))
+            last_beat = onsets[index]
+            played = {int(pitch) for pitch in pitches}
+            expected = chords[last_beat]
+            wrong = bool(played - expected)
+            connection.send(("wrong_note", wrong))
+            connection.send(("quarter", float(quarter_map(beat_to_time(last_beat)) - origin)))
+            connection.send(("beat", last_beat))
+            if not wrong:
+                heard.update(played)
+                if heard == expected:
+                    index += 1
+                    heard.clear()
+    connection.send(("complete", last_beat if index == len(onsets) else None))
 
 
 def list_devices(input_type):
@@ -74,6 +131,10 @@ def run_job(connection, kind, options):
             validate_match(options["score_file"], options["input_type"], options.get("performance_file"))
             connection.send(("status", "Preparing reference and input stream..."))
             score_pointer = options.pop("score_pointer", False)
+            if score_pointer and options["input_type"] == "midi":
+                midi_options = {key: value for key, value in options.items() if key != "input_type"}
+                check_midi_notes(connection, **midi_options)
+                return
             tracker = Matchmaker(**options, unfold_score=False)
             pace_file = score_pointer and bool(options.get("performance_file"))
             if score_pointer:

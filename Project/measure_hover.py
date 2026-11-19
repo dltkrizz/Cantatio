@@ -31,9 +31,10 @@ def measure_bounds(svg, width, height, note_centers=None):
                 if {"note", "bounding-box"}.issubset(child.get("class", "").split()):
                     rect = next(iter(child), None)
                     if rect is not None:
-                        x = float(rect.get("x")) + float(rect.get("width")) / 2
+                        note_width = float(rect.get("width"))
+                        x = float(rect.get("x")) + note_width / 2
                         y = float(rect.get("y")) + float(rect.get("height")) / 2
-                        note_centers[element.get("id")] = (tx + x * sx, ty + y * sy)
+                        note_centers[element.get("id")] = (tx + x * sx, ty + y * sy, note_width * sx)
                     break
         if "measure" in classes and "bounding-box" not in classes:
             measure = {"id": element.get("id"), "rects": []}

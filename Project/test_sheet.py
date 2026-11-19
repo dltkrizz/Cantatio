@@ -147,7 +147,7 @@ class SheetTests(unittest.TestCase):
         self.assertEqual(app.canvas.coords(titles[0])[0], 550)
         self.assertFalse(app.canvas.find_withtag("document_title"))
 
-    def test_compact_header_and_centered_score_follow_window_size(self):
+    def test_vertical_sidebar_and_centered_score_follow_window_size(self):
         import time
         app = MusicApp(self.root)
         app.sheet = self.sheet
@@ -163,7 +163,8 @@ class SheetTests(unittest.TestCase):
             page_width = app.canvas._score_images[0].width()
             self.assertAlmostEqual(left + page_width / 2, app.canvas.winfo_width() / 2, delta=1)
             self.assertLessEqual(page_width, app.canvas.winfo_width())
-            self.assertLess(app.document_header.winfo_height(), 90)
+            self.assertEqual(app.document_sidebar.pack_info()["side"], "right")
+            self.assertGreater(app.document_sidebar.winfo_height(), app.document_sidebar.winfo_width())
             self.assertEqual(app.canvas.xview(), (0., 1.))
 
     def test_midi_notation_conversion(self):

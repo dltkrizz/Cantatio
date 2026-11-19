@@ -89,11 +89,14 @@ class MatchingTests(unittest.TestCase):
             midi = mido.MidiFile(ticks_per_beat=480)
             track = mido.MidiTrack()
             midi.tracks.append(track)
-            messages = []
+            messages = [
+                (0, mido.Message("note_on", note=61, velocity=80)),
+                (60, mido.Message("note_off", note=61)),
+            ]
             offset = min(0, notes[0][0])
             for onset, duration, pitch in notes:
-                messages.append((round((onset - offset) * 480), mido.Message("note_on", note=pitch, velocity=80)))
-                messages.append((round((onset + max(0.1, duration) - offset) * 480), mido.Message("note_off", note=pitch)))
+                messages.append((120 + round((onset - offset) * 480), mido.Message("note_on", note=pitch, velocity=80)))
+                messages.append((120 + round((onset + max(0.1, duration) - offset) * 480), mido.Message("note_off", note=pitch)))
             previous = 0
             for tick, message in sorted(messages, key=lambda pair: pair[0]):
                 track.append(message.copy(time=tick - previous))
@@ -115,6 +118,9 @@ class MatchingTests(unittest.TestCase):
                 self.assertEqual(len(quarters), len(beats))
                 self.assertAlmostEqual(quarters[-1], notes[-1][0])
                 self.assertGreater(len(set(quarters)), 2)
+                checks = [value for kind, value in events if kind == "wrong_note"]
+                self.assertEqual(checks, [True] + [False] * len(notes))
+                self.assertEqual(quarters[:2], [0, 0])
             finally:
                 job.close()
 

@@ -7,13 +7,14 @@ from tkinter import filedialog, messagebox, ttk
 
 from matching_engine import Job, validate_match
 from canvas_scroll import bind_mousewheel
-from sheet_music import draw_score_pointer
+from sheet_music import advance_score_pointer, draw_score_pointer
 from ui_components import LoadingOverlay, configure_theme
 
 
 class MatchWorkspace(tk.Frame):
     def __init__(self, master, score_file=None, *, score_canvas=None):
-        super().__init__(master, bg="#edf1f7", padx=18, pady=18)
+        inset = 8 if score_canvas is not None else 18
+        super().__init__(master, bg="#edf1f7", padx=inset, pady=inset)
         self.appearance = configure_theme(master)
         self.jobs = {}
         self.notes = []
@@ -22,6 +23,8 @@ class MatchWorkspace(tk.Frame):
         self.started = None
         self.beat = None
         self.quarter = None
+        self.quarter_time = None
+        self.wrong_note = False
         self.score_canvas = score_canvas
         self.input_type = tk.StringVar(value="MIDI")
         self.device = tk.StringVar(value="Default")
@@ -45,19 +48,20 @@ class MatchWorkspace(tk.Frame):
         self.appearance.apply()
 
     def _build(self):
-        if self.score_canvas is None:
+        embedded = self.score_canvas is not None
+        if not embedded:
             header = tk.Frame(self, bg="#17243a", padx=18, pady=16)
             header.pack(fill="x")
             tk.Label(header, text="cantatio.  /  live session", bg="#17243a", fg="white",
                      font=(UI_FONT, 18, "bold")).pack(side="left")
             ttk.Button(header, text="Settings", command=lambda: self.appearance.open_settings(self.winfo_toplevel())).pack(side="right")
-        controls = ttk.Frame(self, padding=12)
-        controls.pack(fill="x", pady=(12, 0))
-        if self.score_canvas is None:
+        controls = ttk.Frame(self, padding=0 if embedded else 12)
+        controls.pack(fill="x", pady=0 if embedded else (12, 0))
+        if not embedded:
             self.open_button = ttk.Button(controls, text="Open score", command=self.open_score)
             self.open_button.grid(row=0, column=0, padx=(0, 10))
             ttk.Label(controls, textvariable=self.score_name).grid(row=0, column=1, columnspan=5, sticky="w")
-        ttk.Label(controls, text="Input").grid(row=1, column=0, sticky="w", pady=(14, 4))
+        ttk.Label(controls, text="Input").grid(row=1, column=0, sticky="w", pady=(0 if embedded else 14, 4))
         ttk.Label(controls, text="Live input device").grid(row=1, column=1, sticky="w")
         self.type_menu = ttk.Combobox(controls, textvariable=self.input_type, values=("MIDI", "Audio"), state="readonly", width=8)
         self.type_menu.grid(row=2, column=0, padx=(0, 10))
@@ -67,16 +71,24 @@ class MatchWorkspace(tk.Frame):
         self.refresh_button = ttk.Button(controls, text="Refresh", command=self.refresh_devices)
         self.refresh_button.grid(row=2, column=2, padx=6)
         actions = ttk.Frame(controls)
-        actions.grid(row=4, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        actions.grid(row=4, column=0, columnspan=3, sticky="ew" if embedded else "w",
+                     pady=(4 if embedded else 12, 0))
         self.live_button = ttk.Button(actions, text="Start live", command=self.start_live, style="Primary.TButton")
         self.live_button.pack(side="left", padx=(0, 8))
         self.file_button = ttk.Button(actions, text="Match file", command=self.match_file)
         self.file_button.pack(side="left", padx=(0, 8))
         self.stop_button = ttk.Button(actions, text="Stop", command=self.stop, state="disabled")
         self.stop_button.pack(side="left")
-        ttk.Label(controls, textvariable=self.device_status, wraplength=750).grid(
-            row=3, column=0, columnspan=6, sticky="w", pady=(8, 0))
+        ttk.Label(controls, textvariable=self.device_status, wraplength=520 if embedded else 750).grid(
+            row=3, column=0, columnspan=6, sticky="w", pady=(2 if embedded else 8, 0))
         controls.columnconfigure(1, weight=1)
+        if embedded:
+            ttk.Checkbutton(actions, text="Follow position", variable=self.auto_follow,
+                            command=self.resume_follow).pack(side="right")
+            self.progress = ttk.Progressbar(self, maximum=100, mode="determinate")
+            self.progress.pack(fill="x", pady=(5, 2))
+            ttk.Label(self, textvariable=self.status, wraplength=520).pack(anchor="w")
+            return
         bar = ttk.Frame(self, padding=(8, 10))
         bar.pack(fill="x")
         ttk.Label(bar, textvariable=self.position).pack(side="left")
@@ -84,9 +96,6 @@ class MatchWorkspace(tk.Frame):
                         command=self.resume_follow).pack(side="right")
         self.progress = ttk.Progressbar(self, maximum=100)
         self.progress.pack(fill="x", pady=(0, 8))
-        if self.score_canvas is not None:
-            ttk.Label(self, textvariable=self.status, wraplength=750).pack(anchor="w")
-            return
         viewer = ttk.Frame(self)
         viewer.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(viewer, bg="white", highlightthickness=0,
@@ -199,6 +208,8 @@ class MatchWorkspace(tk.Frame):
 
     def _reset_position(self):
         self.beat = self.quarter = None
+        self.quarter_time = None
+        self.wrong_note = False
         self.progress["value"] = 0
         self._update_position()
         if self.score_canvas is not None:
@@ -208,8 +219,11 @@ class MatchWorkspace(tk.Frame):
             self.canvas.itemconfigure("note", fill=self.appearance.palette["note"])
 
     def redraw_pointer(self, follow=False):
-        draw_score_pointer(self.score_canvas, self.quarter, self.appearance.palette["accent"],
-                           follow=follow and self.auto_follow.get())
+        quarter = self.quarter
+        if quarter is not None and self.quarter_time is not None and not self.wrong_note and "match" in self.jobs:
+            quarter = advance_score_pointer(self.score_canvas, quarter, time.monotonic() - self.quarter_time)
+        draw_score_pointer(self.score_canvas, quarter, follow=follow and self.auto_follow.get(),
+                           wrong=self.wrong_note)
 
     def resume_follow(self):
         if self.score_canvas is not None and self.auto_follow.get():
@@ -313,13 +327,23 @@ class MatchWorkspace(tk.Frame):
                                            "No input devices detected. You can still match a performance file.")
                 elif kind == "beat":
                     self._show_beat(value)
+                elif kind == "wrong_note":
+                    self.wrong_note = value
+                    self.quarter_time = time.monotonic()
                 elif kind == "quarter":
-                    self.quarter = value
+                    if value != self.quarter:
+                        self.quarter = value
+                        self.quarter_time = time.monotonic()
                     self.redraw_pointer(follow=True)
                 elif kind == "status":
                     self.status.set(value)
                 elif kind == "complete":
-                    self.status.set("Matching complete" if value is not None else "Finished without position estimates. Check the performance input.")
+                    if value is not None:
+                        self.status.set("Matching complete")
+                    elif self.score_canvas is not None and self.input_type.get() == "MIDI":
+                        self.status.set("MIDI ended before all score notes were matched.")
+                    else:
+                        self.status.set("Finished without position estimates. Check the performance input.")
                 elif kind == "error":
                     prefix = "Device scan" if name == "devices" else "Matching" if name == "match" else "Score load"
                     target = self.device_status if name == "devices" else self.status
@@ -334,6 +358,8 @@ class MatchWorkspace(tk.Frame):
                 self._controls()
         if self.started is not None:
             self._update_position()
+            if self.score_canvas is not None and self.quarter_time is not None:
+                self.redraw_pointer(follow=True)
         self.after_id = self.after(50, self._poll)
 
     def _update_position(self):
