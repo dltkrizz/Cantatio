@@ -1,0 +1,348 @@
+from ui_fonts import UI_FONT
+"""Shared matching controls and beat/pitch preview for Cantatio."""
+from pathlib import Path
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from matching_engine import Job, validate_match
+from canvas_scroll import bind_mousewheel
+from sheet_music import draw_score_pointer
+from ui_components import LoadingOverlay, configure_theme
+
+
+class MatchWorkspace(tk.Frame):
+    def __init__(self, master, score_file=None, *, score_canvas=None):
+        super().__init__(master, bg="#edf1f7", padx=18, pady=18)
+        self.appearance = configure_theme(master)
+        self.jobs = {}
+        self.notes = []
+        self.score_file = None
+        self.devices = {"Default": None}
+        self.started = None
+        self.beat = None
+        self.quarter = None
+        self.score_canvas = score_canvas
+        self.input_type = tk.StringVar(value="MIDI")
+        self.device = tk.StringVar(value="Default")
+        self.score_name = tk.StringVar(value="Open a score to begin")
+        self.status = tk.StringVar(value="Ready")
+        self.device_status = tk.StringVar(value="Scanning devices...")
+        self.position = tk.StringVar(value="Beat — | Elapsed 00:00")
+        self.auto_follow = tk.BooleanVar(value=True)
+        self._build()
+        self.loading_overlay = LoadingOverlay(self if score_canvas is not None else self.canvas.master)
+        self.bind("<Destroy>", self._destroy, add=True)
+        self.after_id = self.after(50, self._poll)
+        self.refresh_devices()
+        default = Path(__file__).with_name("score.musicxml")
+        if score_file or (score_canvas is None and default.is_file()):
+            self.load_score(score_file or default)
+        elif score_canvas is not None:
+            self.status.set("Open a score to start matching.")
+        self._controls()
+        self.appearance.subscribe(self, self._apply_plot_theme)
+        self.appearance.apply()
+
+    def _build(self):
+        if self.score_canvas is None:
+            header = tk.Frame(self, bg="#17243a", padx=18, pady=16)
+            header.pack(fill="x")
+            tk.Label(header, text="cantatio.  /  live session", bg="#17243a", fg="white",
+                     font=(UI_FONT, 18, "bold")).pack(side="left")
+            ttk.Button(header, text="Settings", command=lambda: self.appearance.open_settings(self.winfo_toplevel())).pack(side="right")
+        controls = ttk.Frame(self, padding=12)
+        controls.pack(fill="x", pady=(12, 0))
+        if self.score_canvas is None:
+            self.open_button = ttk.Button(controls, text="Open score", command=self.open_score)
+            self.open_button.grid(row=0, column=0, padx=(0, 10))
+            ttk.Label(controls, textvariable=self.score_name).grid(row=0, column=1, columnspan=5, sticky="w")
+        ttk.Label(controls, text="Input").grid(row=1, column=0, sticky="w", pady=(14, 4))
+        ttk.Label(controls, text="Live input device").grid(row=1, column=1, sticky="w")
+        self.type_menu = ttk.Combobox(controls, textvariable=self.input_type, values=("MIDI", "Audio"), state="readonly", width=8)
+        self.type_menu.grid(row=2, column=0, padx=(0, 10))
+        self.type_menu.bind("<<ComboboxSelected>>", lambda _: self.refresh_devices())
+        self.device_menu = ttk.Combobox(controls, textvariable=self.device, values=("Default",), state="readonly", width=30)
+        self.device_menu.grid(row=2, column=1, sticky="ew")
+        self.refresh_button = ttk.Button(controls, text="Refresh", command=self.refresh_devices)
+        self.refresh_button.grid(row=2, column=2, padx=6)
+        actions = ttk.Frame(controls)
+        actions.grid(row=4, column=0, columnspan=3, sticky="w", pady=(12, 0))
+        self.live_button = ttk.Button(actions, text="Start live", command=self.start_live, style="Primary.TButton")
+        self.live_button.pack(side="left", padx=(0, 8))
+        self.file_button = ttk.Button(actions, text="Match file", command=self.match_file)
+        self.file_button.pack(side="left", padx=(0, 8))
+        self.stop_button = ttk.Button(actions, text="Stop", command=self.stop, state="disabled")
+        self.stop_button.pack(side="left")
+        ttk.Label(controls, textvariable=self.device_status, wraplength=750).grid(
+            row=3, column=0, columnspan=6, sticky="w", pady=(8, 0))
+        controls.columnconfigure(1, weight=1)
+        bar = ttk.Frame(self, padding=(8, 10))
+        bar.pack(fill="x")
+        ttk.Label(bar, textvariable=self.position).pack(side="left")
+        ttk.Checkbutton(bar, text="Follow position", variable=self.auto_follow,
+                        command=self.resume_follow).pack(side="right")
+        self.progress = ttk.Progressbar(self, maximum=100)
+        self.progress.pack(fill="x", pady=(0, 8))
+        if self.score_canvas is not None:
+            ttk.Label(self, textvariable=self.status, wraplength=750).pack(anchor="w")
+            return
+        viewer = ttk.Frame(self)
+        viewer.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(viewer, bg="white", highlightthickness=0,
+                                xscrollincrement=24, yscrollincrement=24)
+        vertical = ttk.Scrollbar(viewer, orient="vertical", command=self.canvas.yview)
+        horizontal = ttk.Scrollbar(viewer, orient="horizontal", command=self.canvas.xview)
+        self.canvas.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        vertical.pack(side="right", fill="y")
+        horizontal.pack(side="bottom", fill="x")
+        self.canvas.pack(fill="both", expand=True)
+        bind_mousewheel(self.canvas, horizontal=True, on_scroll=lambda: self.auto_follow.set(False))
+        ttk.Label(self, text="Wheel: scroll time · Shift+wheel: scroll pitch · Position is an estimate, not an accuracy score").pack(anchor="w", pady=(8, 2))
+        ttk.Label(self, textvariable=self.status, wraplength=900).pack(anchor="w")
+
+    def _job(self, name, **options):
+        self._close_job(name)
+        try:
+            self.jobs[name] = Job(name, **options)
+            return True
+        except Exception as error:
+            self.status.set(f"Could not start worker: {error}")
+            return False
+
+    def _close_job(self, name):
+        job = self.jobs.pop(name, None)
+        if job:
+            job.close()
+
+    def refresh_devices(self):
+        self.devices = {"Default": None}
+        self.device.set("Default")
+        self.device_menu.configure(values=("Default",))
+        self.device_status.set("Scanning input devices...")
+        self._job("devices", input_type=self.input_type.get().lower())
+
+    def open_score(self):
+        path = filedialog.askopenfilename(parent=self, title="Choose a score", filetypes=[
+            ("MusicXML / MIDI score", "*.musicxml *.mxl *.xml *.mid *.midi")])
+        if path:
+            self.load_score(path)
+
+    def load_score(self, path):
+        self.stop(silent=True)
+        self._close_job("score")
+        self.loading_overlay.hide()
+        self.score_file = str(Path(path).resolve()) if path else None
+        self.notes = []
+        self._reset_position()
+        if not path:
+            self.status.set("Open a score to start matching.")
+            self._controls()
+            return
+        self.score_name.set(Path(path).name)
+        if self.score_canvas is None:
+            self.canvas.delete("all")
+        self.status.set("Loading score notes...")
+        self._job("score", path=self.score_file)
+        if "score" in self.jobs:
+            self.loading_overlay.show(path, self.cancel_score_load)
+        self._controls()
+
+    def cancel_score_load(self):
+        self._close_job("score")
+        self.loading_overlay.hide()
+        self.status.set("Score loading cancelled. Open a score to try again.")
+        self._controls()
+
+    def _controls(self):
+        running = "match" in self.jobs
+        self.refresh_button.configure(state="disabled" if running else "normal")
+        if self.score_canvas is None:
+            self.open_button.configure(state="disabled" if running else "normal")
+        for widget in (self.type_menu, self.device_menu):
+            widget.configure(state="disabled" if running else "readonly")
+        for widget in (self.live_button, self.file_button):
+            widget.configure(state="normal" if self.notes and not running and "score" not in self.jobs else "disabled")
+        self.stop_button.configure(state="normal" if running else "disabled")
+
+    def start_live(self):
+        self.start_match()
+
+    def match_file(self):
+        input_type = self.input_type.get().lower()
+        suffixes = "*.mid *.midi" if input_type == "midi" else "*.wav *.flac *.ogg *.mp3"
+        path = filedialog.askopenfilename(parent=self, title=f"Choose {input_type.upper()} performance", filetypes=[("Performance", suffixes)])
+        if path:
+            self.start_match(path)
+
+    def start_match(self, performance=None):
+        if "match" in self.jobs or not self.notes:
+            return
+        input_type = self.input_type.get().lower()
+        try:
+            validate_match(self.score_file, input_type, performance)
+        except ValueError as error:
+            messagebox.showerror("Cannot start match", str(error), parent=self)
+            return
+        options = {"score_file": self.score_file, "input_type": input_type}
+        if self.score_canvas is not None:
+            options["score_pointer"] = True
+        if performance:
+            options["performance_file"] = str(performance)
+        else:
+            options["device_name_or_index"] = self.devices.get(self.device.get())
+        self._reset_position()
+        self.status.set("Starting matching worker...")
+        if self._job("match", **options):
+            self.started = time.monotonic()
+        self._controls()
+
+    def _reset_position(self):
+        self.beat = self.quarter = None
+        self.progress["value"] = 0
+        self._update_position()
+        if self.score_canvas is not None:
+            self.redraw_pointer()
+        else:
+            self.canvas.delete("cursor")
+            self.canvas.itemconfigure("note", fill=self.appearance.palette["note"])
+
+    def redraw_pointer(self, follow=False):
+        draw_score_pointer(self.score_canvas, self.quarter, self.appearance.palette["accent"],
+                           follow=follow and self.auto_follow.get())
+
+    def resume_follow(self):
+        if self.score_canvas is not None and self.auto_follow.get():
+            self.redraw_pointer(follow=True)
+
+    def stop(self, silent=False):
+        running = "match" in self.jobs
+        if running:
+            self._update_position()
+        self._close_job("match")
+        self.started = None
+        if running and not silent:
+            self.status.set("Stopped. Start again to match from the beginning.")
+        self._controls()
+
+    def _draw_notes(self):
+        palette = self.appearance.palette
+        c = self.canvas
+        c.delete("all")
+        self.first_beat = min(0.0, self.notes[0][0])
+        self.end_beat = max(onset + duration for onset, duration, _ in self.notes)
+        self.low_pitch = min(pitch for _, _, pitch in self.notes) - 2
+        high = max(pitch for _, _, pitch in self.notes) + 2
+        self.roll_height = max(240, (high - self.low_pitch + 1) * 12)
+        width = max(760, 90 + (self.end_beat - self.first_beat) * 48)
+        for pitch in range(self.low_pitch, high + 1):
+            y = self._y(pitch)
+            c.create_line(65, y, width, y, fill=palette["border"])
+            if pitch % 12 == 0:
+                c.create_text(30, y, text=f"C{pitch // 12 - 1}", fill=palette["muted"])
+        for beat in range(int(self.first_beat), int(self.end_beat) + 2):
+            x = self._x(beat)
+            c.create_line(x, 30, x, self.roll_height, fill=palette["border"])
+            c.create_text(x, 16, text=str(beat), fill=palette["muted"])
+        self.note_items = []
+        for onset, duration, pitch in self.notes:
+            x, y = self._x(onset), self._y(pitch)
+            item = c.create_rectangle(x, y - 4, x + max(5, duration * 48), y + 4,
+                                      fill=palette["note"], outline="", tags="note")
+            self.note_items.append((item, onset, duration))
+        self.roll_width = width
+        c.configure(scrollregion=(0, 0, width, self.roll_height + 30))
+        c.xview_moveto(0)
+        c.yview_moveto(0)
+
+    def _x(self, beat):
+        return 75 + (beat - self.first_beat) * 48
+
+    def _y(self, pitch):
+        return self.roll_height - 15 - (pitch - self.low_pitch) * 12
+
+    def _show_beat(self, beat):
+        self.beat = beat
+        span = self.end_beat - self.first_beat
+        self.progress["value"] = max(0, min(100, 100 * (beat - self.first_beat) / max(span, 0.001)))
+        if self.score_canvas is not None:
+            return
+        self.canvas.delete("cursor")
+        x = self._x(beat)
+        self.canvas.create_line(x, 28, x, self.roll_height, fill=self.appearance.palette["accent"], width=3, tags="cursor")
+        for item, onset, duration in self.note_items:
+            active = onset <= beat < onset + max(duration, 0.15)
+            self.canvas.itemconfigure(item, fill=self.appearance.palette["accent"] if active else self.appearance.palette["note"])
+        if self.auto_follow.get():
+            left, right = self.canvas.canvasx(0), self.canvas.canvasx(self.canvas.winfo_width())
+            if x < left + 40 or x > right - 60:
+                self.canvas.xview_moveto(max(0, (x - 100) / self.roll_width))
+
+    def _apply_plot_theme(self, palette):
+        if self.score_canvas is not None:
+            if self.winfo_ismapped():
+                self.redraw_pointer()
+            return
+        if not self.notes:
+            return
+        x, y = self.canvas.xview()[0], self.canvas.yview()[0]
+        follow = self.auto_follow.get()
+        self.auto_follow.set(False)
+        self._draw_notes()
+        if self.beat is not None:
+            self._show_beat(self.beat)
+        self.auto_follow.set(follow)
+        self.canvas.xview_moveto(x)
+        self.canvas.yview_moveto(y)
+
+    def _poll(self):
+        for name, job in list(self.jobs.items()):
+            for kind, value in job.poll():
+                if kind == "score":
+                    self.notes = value
+                    if self.score_canvas is None:
+                        self._draw_notes()
+                    else:
+                        self.first_beat = min(0.0, self.notes[0][0])
+                        self.end_beat = max(onset + duration for onset, duration, _ in self.notes)
+                    self.status.set(f"Ready · {len(value)} notes loaded")
+                elif kind == "devices":
+                    self.devices.update(value)
+                    self.device_menu.configure(values=tuple(self.devices))
+                    self.device_status.set(f"{len(value)} input device(s) found" if value else
+                                           "No input devices detected. You can still match a performance file.")
+                elif kind == "beat":
+                    self._show_beat(value)
+                elif kind == "quarter":
+                    self.quarter = value
+                    self.redraw_pointer(follow=True)
+                elif kind == "status":
+                    self.status.set(value)
+                elif kind == "complete":
+                    self.status.set("Matching complete" if value is not None else "Finished without position estimates. Check the performance input.")
+                elif kind == "error":
+                    prefix = "Device scan" if name == "devices" else "Matching" if name == "match" else "Score load"
+                    target = self.device_status if name == "devices" else self.status
+                    target.set(f"{prefix}: {value}")
+            if job.terminal:
+                self._close_job(name)
+                if name == "score":
+                    self.loading_overlay.hide()
+                if name == "match":
+                    self._update_position()
+                    self.started = None
+                self._controls()
+        if self.started is not None:
+            self._update_position()
+        self.after_id = self.after(50, self._poll)
+
+    def _update_position(self):
+        elapsed = int(time.monotonic() - self.started) if self.started is not None else 0
+        beat = f"{self.beat:.2f}" if self.beat is not None else "—"
+        self.position.set(f"Beat {beat} | Elapsed {elapsed // 60:02d}:{elapsed % 60:02d}")
+
+    def _destroy(self, event):
+        if event.widget is self:
+            self.after_cancel(self.after_id)
+            for name in list(self.jobs):
+                self._close_job(name)

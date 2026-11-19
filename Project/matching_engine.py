@@ -1,0 +1,169 @@
+"""Isolated score following jobs; no Tk or device imports at startup."""
+import math
+import multiprocessing as mp
+from pathlib import Path
+import time
+
+SCORE_SUFFIXES = {".musicxml", ".xml", ".mxl", ".mid", ".midi"}
+PERFORMANCE_SUFFIXES = {
+    "audio": {".wav", ".flac", ".ogg", ".mp3"},
+    "midi": {".mid", ".midi"},
+}
+
+
+def validate_match(score, input_type, performance=None):
+    if input_type not in PERFORMANCE_SUFFIXES:
+        raise ValueError("Choose Audio or MIDI input.")
+    if not score or not Path(score).is_file():
+        raise ValueError("Open an existing score first.")
+    if Path(score).suffix.lower() not in SCORE_SUFFIXES:
+        raise ValueError("Choose a MusicXML or MIDI score.")
+    if performance:
+        if not Path(performance).is_file():
+            raise ValueError("The performance file no longer exists.")
+        if Path(performance).suffix.lower() not in PERFORMANCE_SUFFIXES[input_type]:
+            raise ValueError(f"Choose a supported {input_type.upper()} performance file.")
+
+
+def load_notes(path):
+    import partitura
+    from partitura.score import merge_parts
+
+    if Path(path).suffix.lower() in {".musicxml", ".xml", ".mxl"}:
+        score = partitura.load_musicxml(str(path), ignore_invisible_objects=True, force_note_ids="keep")
+    else:
+        score = partitura.load_score(str(path))
+    notes = merge_parts(score.parts).note_array()
+    result = sorted((float(n["onset_beat"]), float(n["duration_beat"]), int(n["pitch"])) for n in notes)
+    if not result:
+        raise ValueError("This score contains no pitched notes to match.")
+    return result
+
+
+def list_devices(input_type):
+    if input_type == "midi":
+        import mido
+        return [(name, name) for name in mido.get_input_names()]
+    from matchmaker.utils.audio import get_audio_devices
+    return [(f"{d.device_index}: {d.name}", d.device_index)
+            for d in get_audio_devices() if d.input_channels > 0]
+
+
+def error_message(error):
+    if isinstance(error, ModuleNotFoundError):
+        return f"Missing dependency: {error.name}. Install Project/requirements.txt in this Python environment."
+    message = str(error)
+    if "fluidsynth" in message.lower() or "soundfont" in message.lower():
+        return f"Audio matching needs FluidSynth and a usable SoundFont. {message}"
+    return message or type(error).__name__
+
+
+def run_job(connection, kind, options):
+    """Child owns the stream, so Stop also releases idle device listeners."""
+    try:
+        if kind == "sheet":
+            from sheet_music import load_sheet
+            connection.send(("sheet", load_sheet(options["path"],
+                progress=lambda value: connection.send(("progress", value)))))
+        elif kind == "score":
+            connection.send(("score", load_notes(options["path"])))
+        elif kind == "devices":
+            connection.send(("devices", list_devices(options["input_type"])))
+        else:
+            from matchmaker import Matchmaker
+            validate_match(options["score_file"], options["input_type"], options.get("performance_file"))
+            connection.send(("status", "Preparing reference and input stream..."))
+            score_pointer = options.pop("score_pointer", False)
+            tracker = Matchmaker(**options, unfold_score=False)
+            pace_file = score_pointer and bool(options.get("performance_file"))
+            if score_pointer:
+                quarter_map = tracker.score_part.quarter_map
+                beat_to_time = tracker.score_part.inv_beat_map
+                origin = quarter_map(tracker.score_part.first_point.t)
+            connection.send(("status", "Matching file..." if options.get("performance_file") else "Listening for input..."))
+            last_send = 0.0
+            last_beat = None
+            playback_start = None
+            for position in tracker.run(verbose=False):
+                beat = float(position)
+                if not math.isfinite(beat):
+                    continue
+                last_beat = beat
+                now = time.monotonic()
+                if pace_file:
+                    performance_time = tracker.score_follower.current_perf_time
+                    if playback_start is None:
+                        playback_start = now - performance_time
+                    delay = playback_start + performance_time - now
+                    if delay > 0:
+                        time.sleep(delay)
+                        now = time.monotonic()
+                if now - last_send >= 1 / 30:
+                    if score_pointer:
+                        connection.send(("quarter", float(quarter_map(beat_to_time(beat)) - origin)))
+                    connection.send(("beat", beat))
+                    last_send = now
+            if last_beat is not None:
+                if score_pointer:
+                    connection.send(("quarter", float(quarter_map(beat_to_time(last_beat)) - origin)))
+                connection.send(("beat", last_beat))
+            connection.send(("complete", last_beat))
+    except Exception as error:
+        connection.send(("error", error_message(error)))
+    finally:
+        connection.close()
+
+
+class Job:
+    """A fresh pipe per run avoids stale updates after restart."""
+    def __init__(self, kind, **options):
+        context = mp.get_context("spawn")
+        self.connection, sender = context.Pipe(duplex=False)
+        self.process = context.Process(target=run_job, args=(sender, kind, options), daemon=True)
+        try:
+            self.process.start()
+        except Exception:
+            self.connection.close()
+            raise
+        finally:
+            sender.close()
+        self.terminal = False
+
+    def poll(self):
+        events = []
+        try:
+            for _ in range(200):
+                if not self.connection.poll():
+                    break
+                event = self.connection.recv()
+                events.append(event)
+                if event[0] in {"sheet", "score", "devices", "complete", "error"}:
+                    self.terminal = True
+        except (EOFError, OSError):
+            pass
+        if not self.process.is_alive() and not self.terminal:
+            # The child can send its final message between the last poll and
+            # is_alive(). Drain again before reporting an unexpected exit.
+            try:
+                while self.connection.poll():
+                    event = self.connection.recv()
+                    events.append(event)
+                    if event[0] in {"sheet", "score", "devices", "complete", "error"}:
+                        self.terminal = True
+            except (EOFError, OSError):
+                pass
+            if not self.terminal:
+                self.terminal = True
+                events.append(("error", f"Worker exited unexpectedly (code {self.process.exitcode})."))
+        return events
+
+    def close(self):
+        if self.process.is_alive():
+            self.process.terminate()
+        self.process.join(timeout=0.2)
+        if self.process.is_alive():
+            self.process.kill()
+            self.process.join(timeout=0.2)
+        self.connection.close()
+        if not self.process.is_alive():
+            self.process.close()

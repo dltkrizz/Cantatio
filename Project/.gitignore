@@ -1,0 +1,6 @@
+/.venv*/
+/**/__pycache__/
+*.py[cod]
+/.cantatio-settings.json
+/.pytest_cache/
+/.git-clean-index-*

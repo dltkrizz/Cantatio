@@ -1,0 +1,74 @@
+# Cantatio matching
+
+From the repository folder in PowerShell:
+
+```powershell
+Project/.venv312/Scripts/python.exe Project/test.py
+```
+
+Both entry points show a themed startup splash while the main window initializes,
+then reveal the workspace automatically. The startup splash is separate from the
+score-import loading screen.
+
+In the editor, open a score and click **Match music** to show matching controls
+above the sheet. Start a live match or choose a performance file. A pointer marks
+the estimated position on the printed notes, and **Follow position** scrolls the
+sheet as you play. Use **Score view** to hide the controls and stop an active
+match. **Done** in Settings returns to the page you were using.
+
+Run `Project/mai.py` to open the standalone matching workspace.
+
+**Settings** opens appearance preferences in either window. Choose **Light**,
+**Dark**, or **Midnight**; changes apply immediately to every open Cantatio window.
+The theme is saved in `Project/.cantatio-settings.json` for the next launch.
+Appearance choices are preview cards arranged side by side. Theme changes apply
+directly without screenshot captures or full-window animations.
+Score paper remains white for readability. In the editor, **Ctrl+,** opens Settings.
+Move the pointer over a measure to darken that bar slightly. Hover feedback works
+on imported pages and the blank template, follows scrolling, and clears on leaving.
+
+In the editor, **Open score** automatically fills the sheet with the imported
+notes. A loading screen shows rendering progress and lets you cancel; cancelling
+or a failed import keeps your previous score. **Ctrl+O** opens a score and **Esc**
+cancels an import. The document header shows the page and note counts when ready.
+Verovio engraves the original MusicXML with music glyphs, rhythmic spacing,
+beams, rests, chords, ties and multiple voices. All pages appear in the scrollable
+sheet. MIDI is converted to written notation first; use MusicXML when you have it
+to preserve the original notation.
+Use the mouse wheel to scroll the sheet vertically, or **Shift+wheel** horizontally.
+In the matching preview, the wheel scrolls time and **Shift+wheel** scrolls pitch.
+Manual scrolling switches off **Follow position**; re-enable it to follow the cursor.
+
+1. **Open score**: MusicXML (`.musicxml`, `.xml`, `.mxl`) or MIDI.
+2. Select **MIDI** or **Audio**. **Refresh** rescans live input devices.
+3. For live input, select a keyboard/MIDI port or microphone and click **Start live**.
+   **Default** uses the backend's default microphone or first available MIDI port.
+4. For a recording, click **Match file**. MIDI accepts `.mid`/`.midi`; audio accepts
+   `.wav`, `.flac`, `.ogg`, `.mp3`. File matching ignores the live device selection.
+5. **Stop** ends the worker and releases its device. Starting again begins a new session.
+
+The beat/pitch preview shows actual score notes, highlights notes at the estimated
+position, and follows the cursor horizontally. Uncheck **Follow position** to scroll
+manually. The progress bar indicates score position, not playing accuracy. Repeats
+are followed on the written timeline; repeat expansion is disabled so the cursor
+and follower share the same coordinates.
+
+Create a local Python 3.12 environment from the repository root:
+
+```powershell
+py -3.12 -m venv Project/.venv312
+Project/.venv312/Scripts/python.exe -m pip install -r Project/requirements.txt
+```
+
+Audio reference generation also requires a working native **FluidSynth** installation
+and SoundFont accessible to pymatchmaker. If unavailable, MIDI matching can still be
+used. Device and dependency failures appear in the workspace status.
+
+Regression checks (including a generated MIDI performance matched to the sample score):
+
+```powershell
+cd Project
+.venv312/Scripts/python.exe -m unittest test_matching -v
+.venv312/Scripts/python.exe -m unittest test_sheet -v
+.venv312/Scripts/python.exe -m unittest test_loading -v
+```
