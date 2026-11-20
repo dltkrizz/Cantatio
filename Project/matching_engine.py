@@ -120,7 +120,7 @@ def run_job(connection, kind, options):
     try:
         if kind == "sheet":
             from sheet_music import load_sheet
-            connection.send(("sheet", load_sheet(options["path"],
+            connection.send(("sheet", load_sheet(options["path"], include_svg=False,
                 progress=lambda value: connection.send(("progress", value)))))
         elif kind == "score":
             connection.send(("score", load_notes(options["path"])))

@@ -1,10 +1,15 @@
 """Playable keyboard, note recording, and MusicXML export."""
 from collections import defaultdict
-from threading import Lock
+from queue import Empty, SimpleQueue
+from threading import Lock, Thread
 import time
 import tkinter as tk
 from tkinter import ttk
 import xml.etree.ElementTree as ET
+
+from ui_components import pack_status_label
+from ui_fonts import UI_FONT
+from appearance import get_appearance
 
 KEYS = dict(zip("awsedftgyhujk", range(60, 73)))
 MEASURE = 16  # Four quarter-note beats, four ticks per beat.
@@ -193,7 +198,7 @@ class PianoPanel(ttk.Frame):
         self.auto_record = False
         self.recording_xml = None
         self.bpm = tk.StringVar(value="100")
-        self.message = tk.StringVar(value="Use a MIDI keyboard or play with A S D F G H J K and W E T Y U.")
+        self.message = tk.StringVar()
         self.held = {}
         self.release_jobs = {}
         self.starts = {}
@@ -202,13 +207,36 @@ class PianoPanel(ttk.Frame):
         self.midi_port = None
         self.midi_preference = None
         self.midi_poll_job = None
+        self.midi_scan_job = None
+        self.midi_devices_scanned = False
         self.midi_device = tk.StringVar(value="Off")
         self.midi_status = tk.StringVar()
         controls = ttk.Frame(self)
         controls.pack(fill="x")
-        ttk.Label(controls, text="Tempo").pack(side="left")
-        self.tempo = ttk.Spinbox(controls, from_=30, to=240, width=4, textvariable=self.bpm)
-        self.tempo.pack(side="left", padx=(5, 10))
+        ttk.Label(controls, text="Tempo").pack(side="left", padx=(0, 6))
+        tempo_group = ttk.Frame(controls, style="Tempo.TFrame", padding=(2, 1))
+        tempo_group.pack(side="left", padx=(0, 10))
+        down = ttk.Button(tempo_group, text="−", width=2, style="TempoStep.TButton",
+                          command=lambda: self.adjust_tempo(-5))
+        down.pack(side="left")
+        self.tempo = tk.Entry(tempo_group, width=3, justify="center", relief="flat", borderwidth=0,
+                              highlightthickness=0, font=(UI_FONT, 11, "bold"), textvariable=self.bpm)
+        self.tempo.pack(side="left")
+        appearance = get_appearance(self)
+
+        def theme_tempo(palette):
+            self.tempo.configure(background=palette["button"], foreground=palette["text"],
+                                 insertbackground=palette["text"], disabledbackground=palette["button"],
+                                 disabledforeground=palette["muted"], selectbackground=palette["hover"],
+                                 selectforeground=palette["text"])
+
+        appearance.subscribe(self.tempo, theme_tempo)
+        theme_tempo(appearance.palette)
+        ttk.Label(tempo_group, text="BPM", style="TempoUnit.TLabel").pack(side="left", padx=(2, 4))
+        up = ttk.Button(tempo_group, text="+", width=2, style="TempoStep.TButton",
+                        command=lambda: self.adjust_tempo(5))
+        up.pack(side="left")
+        self.tempo_controls = (down, self.tempo, up)
         self.record_button = ttk.Button(controls, text="Record", command=self.toggle_recording)
         self.record_button.pack(side="left")
         self.save_button = ttk.Button(controls, text="Save MusicXML", state="disabled",
@@ -219,11 +247,11 @@ class PianoPanel(ttk.Frame):
         ttk.Label(midi, text="MIDI input").pack(side="left")
         ttk.Button(midi, text="Refresh", command=self.refresh_midi).pack(side="right")
         self.midi_menu = ttk.Combobox(midi, textvariable=self.midi_device, values=("Off",),
-                                     state="readonly", width=14)
+                                     state="readonly", width=14, style="Device.TCombobox")
         self.midi_menu.pack(side="left", fill="x", expand=True, padx=5)
         self.midi_menu.bind("<<ComboboxSelected>>", self.connect_midi)
-        ttk.Label(self, textvariable=self.midi_status, wraplength=320).pack(anchor="w")
-        ttk.Label(self, textvariable=self.message, wraplength=520).pack(anchor="w")
+        pack_status_label(self, self.midi_status, 320)
+        pack_status_label(self, self.message, 520)
         root = self.winfo_toplevel()
         root.bind("<KeyPress>", self.key_press, add=True)
         root.bind("<KeyRelease>", self.key_release, add=True)
@@ -260,11 +288,34 @@ class PianoPanel(ttk.Frame):
                     self.release(source)
 
     def refresh_midi(self, *, auto_connect=False):
-        try:
-            import mido
+        self.cancel_midi_scan()
+        result = SimpleQueue()
 
-            ports = mido.get_input_names()
-        except (ImportError, OSError, RuntimeError) as error:
+        def scan():
+            try:
+                import mido
+
+                result.put((mido.get_input_names(), None))
+            except (ImportError, OSError, RuntimeError) as error:
+                result.put(((), error))
+
+        Thread(target=scan, daemon=True).start()
+        self.midi_scan_job = self.after(15, self.receive_midi_devices, result, auto_connect)
+
+    def cancel_midi_scan(self):
+        if self.midi_scan_job is not None:
+            self.after_cancel(self.midi_scan_job)
+            self.midi_scan_job = None
+
+    def receive_midi_devices(self, result, auto_connect):
+        try:
+            ports, error = result.get_nowait()
+        except Empty:
+            self.midi_scan_job = self.after(15, self.receive_midi_devices, result, auto_connect)
+            return
+        self.midi_scan_job = None
+        self.midi_devices_scanned = True
+        if error is not None:
             self.close_midi()
             self.midi_menu.configure(values=("Off",))
             self.midi_status.set(f"MIDI unavailable: {error}")
@@ -297,7 +348,7 @@ class PianoPanel(ttk.Frame):
         self.midi_device.set(name)
         self.midi_preference = name
         self.auto_record = not self.recording
-        self.midi_status.set("Play a MIDI note to start recording." if self.auto_record else "")
+        self.midi_status.set("")
         self.midi_poll_job = self.after(10, self.poll_midi)
 
     def poll_midi(self):
@@ -373,6 +424,13 @@ class PianoPanel(ttk.Frame):
         else:
             self.start_recording(time.monotonic())
 
+    def adjust_tempo(self, change):
+        try:
+            bpm = int(self.bpm.get())
+        except ValueError:
+            bpm = 100
+        self.bpm.set(str(max(30, min(240, bpm + change))))
+
     def start_recording(self, now):
         try:
             bpm = int(self.bpm.get())
@@ -387,7 +445,8 @@ class PianoPanel(ttk.Frame):
         self.auto_record = False
         self.midi_status.set("")
         self.notes.clear()
-        self.tempo.configure(state="disabled")
+        for control in self.tempo_controls:
+            control.configure(state="disabled")
         self.focus_set()
         self.record_button.configure(text="Stop recording")
         self.message.set("Recording. Play along with the moving bar.")
@@ -398,7 +457,8 @@ class PianoPanel(ttk.Frame):
     def finish_recording(self):
         self.release_all()
         self.recording = False
-        self.tempo.configure(state="normal")
+        for control in self.tempo_controls:
+            control.configure(state="normal")
         self.record_button.configure(text="Record")
         if not self.notes:
             self.message.set("No notes were recorded.")
@@ -411,6 +471,7 @@ class PianoPanel(ttk.Frame):
 
     def destroy_panel(self, event):
         if event.widget is self:
+            self.cancel_midi_scan()
             self.held.clear()
             self.close_midi()
             self.sound.close()

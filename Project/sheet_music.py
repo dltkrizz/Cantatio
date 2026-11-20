@@ -38,7 +38,7 @@ def read_musicxml(path):
         document.unlink()
 
 
-def rasterize_pages(toolkit, progress=None):
+def rasterize_pages(toolkit, progress=None, *, include_svg=True):
     import resvg_py
     from PIL import Image
     from fontTools.ttLib import TTFont
@@ -86,18 +86,20 @@ def rasterize_pages(toolkit, progress=None):
                 height = round(image.height * PAGE_WIDTH / image.width)
             from measure_hover import measure_bounds
             centers = {}
-            measures = measure_bounds(svg, PAGE_WIDTH, height, centers)
-            pages.append({"png": png, "svg": svg, "width": PAGE_WIDTH, "height": height,
-                          "measures": measures,
-                          "note_positions": [(onsets[note], *position)
-                                             for note, position in centers.items() if note in onsets]})
+            measures = measure_bounds(root, PAGE_WIDTH, height, centers)
+            page = {"png": png, "width": PAGE_WIDTH, "height": height, "measures": measures,
+                    "note_positions": [(onsets[note], *position)
+                                       for note, position in centers.items() if note in onsets]}
+            if include_svg:
+                page["svg"] = svg
+            pages.append(page)
             if progress:
                 progress({"message": f"Rendered page {number} of {toolkit.getPageCount()}",
                           "completed": number, "total": toolkit.getPageCount()})
     return pages, note_count, sorted(tempos.items())
 
 
-def load_sheet(path, progress=None):
+def load_sheet(path, progress=None, *, include_svg=True):
     if progress:
         progress({"message": "Opening the score..."})
     import verovio
@@ -139,25 +141,39 @@ def load_sheet(path, progress=None):
     loaded = toolkit.loadData(xml_data)
     if not loaded or toolkit.getPageCount() < 1:
         raise ValueError("The engraving engine could not read this score. Choose a valid MusicXML or MIDI file.")
-    pages, note_count, tempos = rasterize_pages(toolkit, progress)
+    pages, note_count, tempos = rasterize_pages(toolkit, progress, include_svg=include_svg)
     return {"title": title, "pages": pages, "note_count": note_count, "tempos": tempos}
 
 
-def draw_sheet(canvas, sheet, ink="#17243a", *, zoom=1):
-    from PIL import Image, ImageTk
+def score_display_width(viewport, zoom):
+    return round(min(PAGE_WIDTH, max(160, viewport - 48)) * zoom)
 
-    # Keep PhotoImage references for the lifetime of the displayed pages.
+
+def prepare_sheet_images(sheet, width):
+    from PIL import Image
+
     images = []
-    page_images = []
-    viewport = canvas.winfo_width() if canvas.winfo_width() > 1 else 1100
-    display_width = round(min(PAGE_WIDTH, max(160, viewport - 48)) * zoom)
-    scroll_width = max(viewport, display_width + 48)
     for page in sheet["pages"]:
         with Image.open(BytesIO(page["png"])) as source:
-            ratio = display_width / page["width"]
-            image = source.resize((display_width, round(page["height"] * ratio)), Image.Resampling.LANCZOS)
-            images.append(ImageTk.PhotoImage(image, master=canvas))
-            page_images.append(image)
+            height = max(1, round(page["height"] * width / page["width"]))
+            images.append(source.resize((width, height), Image.Resampling.LANCZOS, reducing_gap=2.0))
+    return images
+
+
+def draw_sheet(canvas, sheet, ink="#17243a", *, zoom=1, prepared=None):
+    from PIL import ImageTk
+
+    # Keep PhotoImage references for the lifetime of the displayed pages.
+    viewport = canvas.winfo_width() if canvas.winfo_width() > 1 else 1100
+    display_width = score_display_width(viewport, zoom)
+    scroll_width = max(viewport, display_width + 48)
+    cached = getattr(canvas, "_score_raster", None)
+    if cached and cached[0] is sheet and cached[1] == display_width:
+        _, _, page_images, images = cached
+    else:
+        page_images = prepared if prepared is not None else prepare_sheet_images(sheet, display_width)
+        images = [ImageTk.PhotoImage(image, master=canvas) for image in page_images]
+        canvas._score_raster = (sheet, display_width, page_images, images)
     from measure_hover import get_measure_hover
     hover = get_measure_hover(canvas)
     hover.set_regions([])

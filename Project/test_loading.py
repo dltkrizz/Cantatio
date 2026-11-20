@@ -1,4 +1,5 @@
 """Verify loading lifecycle, cancellation, errors, and document state."""
+from concurrent.futures import Future
 from pathlib import Path
 import tkinter as tk
 import unittest
@@ -76,13 +77,28 @@ class LoadingTests(unittest.TestCase):
 
     def test_success_dismisses_overlay_and_updates_summary(self):
         self.app.load_score(self.path)
-        sheet = {"title": "Sample", "pages": [{}, {}], "note_count": 12}
+        sheet = {"title": "Sample", "pages": [{}], "note_count": 12}
         with patch("test.draw_sheet"):
             self.poll([("sheet", sheet)])
         self.assertFalse(self.app.loading_overlay.active)
         self.assertEqual(self.app.document_state.get(), "READY")
-        self.assertIn("2 pages", self.app.document_details.get())
+        self.assertIn("1 page", self.app.document_details.get())
         self.assertEqual(self.app.score_name.get(), self.path.name)
+
+    def test_multipage_import_waits_for_background_image_preparation(self):
+        self.app.load_score(self.path)
+        sheet = {"title": "Sample", "pages": [{}, {}], "note_count": 12}
+        prepared = Future()
+        with patch.object(self.app, "prepare_score_raster", return_value=prepared), patch("test.draw_sheet") as draw:
+            self.poll([("sheet", sheet)])
+            draw.assert_not_called()
+            self.assertTrue(self.app.loading_overlay.active)
+            self.assertIsNone(self.app.sheet)
+            prepared.set_result([])
+            self.poll([])
+        self.assertIs(self.app.sheet, sheet)
+        self.assertIn("2 pages", self.app.document_details.get())
+        self.assertFalse(self.app.loading_overlay.active)
 
     def test_new_sheet_cancels_and_closing_releases_worker(self):
         self.app.load_score(self.path)
@@ -125,6 +141,7 @@ class RealScoreImportTests(unittest.TestCase):
         try:
             with patch("test.filedialog.askopenfilename", return_value=str(Path(__file__).with_name("score.musicxml"))):
                 app.open_button.invoke()
+                app.add_score_button.invoke()
             deadline = time.monotonic() + 60
             while app.sheet_job is not None and time.monotonic() < deadline:
                 root.update()

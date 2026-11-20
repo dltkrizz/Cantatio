@@ -1,12 +1,14 @@
 from ui_fonts import UI_FONT
+from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from time import monotonic
 from tkinter import filedialog, messagebox, ttk
 from canvas_scroll import bind_mousewheel
-from matching_engine import Job
-from sheet_music import draw_sheet, live_note_image
+from matching_engine import Job, SCORE_SUFFIXES
+from file_drop import FileDrop
+from sheet_music import draw_sheet, live_note_image, prepare_sheet_images, score_display_width
 from measure_hover import get_measure_hover
 from logo_font import logo_font
 from ui_components import LoadingOverlay, ImportErrorBanner, configure_theme
@@ -40,6 +42,8 @@ class MusicApp:
         self.score_file = None
         self.match_window = None
         self.match_panel = None
+        self.open_score_panel = None
+        self.score_drop = FileDrop(root, self.receive_score_drop)
         self.piano_panel = None
         self.piano_flyout = None
         self.piano_directory = None
@@ -58,6 +62,11 @@ class MusicApp:
         self.pending_score = None
         self.resize_pending = None
         self.render_width = None
+        self.raster_executor = None
+        self.pending_raster = None
+        self.pending_import = None
+        self.entry_animations = {}
+        self.sidebar_icon_updates = {}
 
         self.chrome = WindowChrome(self.root)
         self.chrome.fit_initial_window(1280, 840)
@@ -150,30 +159,26 @@ class MusicApp:
         tk.Label(sidebar, text="Workspace", bg="white", fg=self.COLORS["muted"],
                  font=(UI_FONT, 10, "bold")).pack(anchor="w", padx=12, pady=(0, 9))
 
-        self.score_button = ttk.Button(sidebar, text="Score view", style="Selected.Nav.TButton",
-                                       command=self.show_score)
-        self.score_button.pack(fill="x", pady=2)
-        self.match_button = ttk.Button(sidebar, text="Match music", style="Nav.TButton",
+        self.match_button = ttk.Button(sidebar, text="Match music", style="Session.Nav.TButton",
                                        command=self.open_match_workspace)
         self.match_button.pack(fill="x", pady=2)
-        new_button = ttk.Button(sidebar, text="New sheet", style="Nav.TButton", command=self.new_sheet)
-        new_button.pack(fill="x", pady=(10, 2))
-        self.open_button = ttk.Button(sidebar, text="Open score", style="Nav.TButton",
-                                      command=self.open_score)
-        self.open_button.pack(fill="x", pady=2)
-        self.piano_button = ttk.Button(sidebar, text="Piano", style="Nav.TButton",
+        self.piano_button = ttk.Button(sidebar, text="Piano", style="Session.Nav.TButton",
                                        command=self.toggle_piano)
         self.piano_button.pack(fill="x", pady=2)
+        self.open_button = ttk.Button(sidebar, text="Open score", style="Nav.TButton",
+                                      command=self.open_score)
+        self.open_button.pack(fill="x", pady=(10, 2))
+        new_button = ttk.Button(sidebar, text="New sheet", style="Nav.TButton", command=self.new_sheet)
+        new_button.pack(fill="x", pady=2)
 
         self.settings_button = ttk.Button(sidebar, text="Settings", style="Nav.TButton",
                                           command=self.open_settings)
         self.settings_button.pack(side="bottom", fill="x")
         self.page_buttons = {
-            "score": self.score_button,
             "match": self.match_button,
             "settings": self.settings_button,
         }
-        for button, icon in ((self.score_button, "score"), (self.match_button, "match"),
+        for button, icon in ((self.match_button, "match"),
                              (new_button, "new"), (self.open_button, "open"),
                              (self.piano_button, "piano"), (self.settings_button, "settings")):
             self.add_sidebar_icon(button, icon)
@@ -183,12 +188,13 @@ class MusicApp:
 
         def apply_icon(palette):
             style = getattr(button, "_cantatio_base_button_style", button.cget("style"))
-            color = palette["badge_text"] if style == "Selected.Nav.TButton" else palette["text"]
+            color = palette["badge_text"] if str(style).startswith("Selected.") else palette["text"]
             if color not in images:
                 images[color] = sidebar_icon(self.root, icon, color)
             button.configure(image=images[color], compound="left")
 
         self.appearance.subscribe(button, apply_icon)
+        self.sidebar_icon_updates[button] = apply_icon
         apply_icon(self.appearance.palette)
 
     def create_document_sidebar(self):
@@ -283,14 +289,16 @@ class MusicApp:
         if self.active_page == "match":
             self.match_window.auto_follow.set(False)
 
-    def draw_template(self):
+    def draw_template(self, prepared=None):
         if self.sheet is not None and self.live_notes is None:
-            draw_sheet(self.canvas, self.sheet, self.COLORS["ink"], zoom=self.score_zoom / 100)
+            draw_sheet(self.canvas, self.sheet, self.COLORS["ink"], zoom=self.score_zoom / 100,
+                       prepared=prepared)
             if self.active_page == "match":
                 self.match_window.redraw_pointer()
             self.canvas.itemconfigure("document_title", fill=self.appearance.palette["text"])
             return
         self.canvas.delete("all")
+        self.canvas._score_raster = None
         self.live_note_images.clear()
         self.canvas.score_onsets = []
         self.canvas.score_note_positions = {}
@@ -368,8 +376,31 @@ class MusicApp:
     def center_score(self, keep_center=None):
         self.resize_pending = None
         self.render_width = self.canvas.winfo_width()
+        if self.pending_raster is not None:
+            self.pending_raster[0].cancel()
+            self.pending_raster = None
+        if self.sheet is not None and self.live_notes is None:
+            viewport = self.render_width if self.render_width > 1 else 1100
+            width = score_display_width(viewport, self.score_zoom / 100)
+            cached = getattr(self.canvas, "_score_raster", None)
+            if not cached or cached[0] is not self.sheet or cached[1] != width:
+                work = self.prepare_score_raster(self.sheet, width)
+                self.pending_raster = (work, self.sheet, width, keep_center)
+                return
+        self.apply_score_layout(keep_center)
+
+    def prepare_score_raster(self, sheet, width):
+        if self.raster_executor is None:
+            self.raster_executor = ThreadPoolExecutor(max_workers=1)
+        return self.raster_executor.submit(prepare_sheet_images, sheet, width)
+
+    def current_score_width(self):
+        viewport = self.canvas.winfo_width()
+        return score_display_width(viewport if viewport > 1 else 1100, self.score_zoom / 100)
+
+    def apply_score_layout(self, keep_center, prepared=None):
         x, y = self.canvas.xview()[0], self.canvas.yview()[0]
-        self.draw_template()
+        self.draw_template(prepared)
         if keep_center:
             _, _, extent_x, extent_y = map(float, self.canvas.cget("scrollregion").split())
             x = keep_center[0] - self.canvas.winfo_width() / (2 * extent_x)
@@ -415,6 +446,7 @@ class MusicApp:
             self.status.set("Stop recording before starting a new sheet.")
             return
         self.show_score()
+        self.close_open_score()
         self.cancel_sheet_load()
         self.import_error.hide()
         self.sheet = None
@@ -430,7 +462,43 @@ class MusicApp:
         if self.live_notes is not None:
             self.status.set("Stop recording before opening another score.")
             return
+        if self.open_score_panel is not None and self.open_score_panel.winfo_manager():
+            self.close_open_score()
+            return
         self.show_score()
+        if self.piano_panel is not None:
+            self.close_piano()
+        if self.open_score_panel is None:
+            self.open_score_panel = self.create_workspace_flyout("Open score")
+            zone = tk.Frame(self.open_score_panel, bg="#edf1f7", padx=24, pady=14,
+                            highlightthickness=1, highlightbackground=self.COLORS["border"])
+            zone.pack(fill="x", padx=8, pady=(2, 8))
+            self.drop_prompt = tk.Label(zone, bg="#edf1f7", fg=self.COLORS["muted"], font=(UI_FONT, 10))
+            self.drop_prompt.pack(pady=(0, 6))
+            self.add_score_button = ttk.Button(zone, text="Add file", command=self.pick_score_file)
+            self.add_score_button.pack()
+            self.appearance.style_widget(self.open_score_panel)
+        accepts_drop = self.score_drop.enable()
+        self.drop_prompt.configure(text="Drop a MusicXML or MIDI file here" if accepts_drop
+                                   else "Choose a MusicXML or MIDI file")
+        self.show_workspace_flyout(self.open_score_panel, self.open_button)
+
+    def close_open_score(self):
+        if self.open_score_panel is not None:
+            self.score_drop.disable()
+            self.cancel_entry_animation(self.open_score_panel)
+            self.open_score_panel.place_forget()
+
+    def receive_score_drop(self, path):
+        if self.open_score_panel is None or not self.open_score_panel.winfo_manager():
+            return
+        if not path or Path(path).suffix.lower() not in SCORE_SUFFIXES or not Path(path).is_file():
+            self.drop_prompt.configure(text="Drop one MusicXML or MIDI file.")
+            return
+        self.close_open_score()
+        self.load_score(path)
+
+    def pick_score_file(self):
         path = filedialog.askopenfilename(
             parent=self.root,
             title="Choose a score file",
@@ -442,6 +510,7 @@ class MusicApp:
         )
 
         if path:
+            self.close_open_score()
             self.load_score(path)
 
     def load_score(self, path):
@@ -452,7 +521,6 @@ class MusicApp:
         self.document_state.set("LOADING")
         self.match_button.configure(state="disabled")
         self.loading_overlay.show(path, self.cancel_loading)
-        self.appearance.apply()
         try:
             self.sheet_job = Job("sheet", path=self.pending_score)
         except Exception as error:
@@ -466,6 +534,9 @@ class MusicApp:
         self.import_error.show(f"{filename}\n\n{message}", self.open_score)
 
     def cancel_sheet_load(self):
+        if self.pending_import is not None:
+            self.pending_import[0].cancel()
+            self.pending_import = None
         if self.sheet_job is not None:
             self.sheet_job.close()
             self.sheet_job = None
@@ -488,34 +559,75 @@ class MusicApp:
         if self.piano_flyout is not None and self.piano_flyout.winfo_manager():
             self.close_piano()
             return "break"
+        if self.open_score_panel is not None and self.open_score_panel.winfo_manager():
+            self.close_open_score()
+            return "break"
 
     def poll_sheet(self):
         try:
-            if self.sheet_job is not None:
+            if self.pending_import is not None:
+                work, sheet, width = self.pending_import
+                if work.done():
+                    current_width = self.current_score_width()
+                    if width == current_width:
+                        self.finish_score_import(sheet, work.result())
+                        self.cancel_sheet_load()
+                    else:
+                        self.pending_import = (self.prepare_score_raster(sheet, current_width), sheet, current_width)
+            elif self.sheet_job is not None:
                 for kind, value in self.sheet_job.poll():
                     if kind == "progress":
                         self.loading_overlay.update_progress(value)
                     elif kind == "sheet":
-                        # Commit only after the display images were created.
-                        draw_sheet(self.canvas, value, self.COLORS["ink"], zoom=self.score_zoom / 100)
-                        self.canvas.itemconfigure("document_title", fill=self.appearance.palette["text"])
-                        self.sheet = value
-                        self.score_file = self.pending_score
-                        self.score_name.set(Path(self.score_file).name)
-                        count = len(value["pages"])
-                        self.document_details.set(f"{count} page{'s' if count != 1 else ''} | {value['note_count']} notes | Engraved score")
-                        self.status.set("Score ready. Start matching when you're ready.")
+                        if len(value["pages"]) > 1:
+                            width = self.current_score_width()
+                            self.pending_import = (self.prepare_score_raster(value, width), value, width)
+                        else:
+                            self.finish_score_import(value)
                     elif kind == "error":
                         self.fail_score_load(value)
                         break
-                if self.sheet_job is not None and self.sheet_job.terminal:
+                if self.sheet_job is not None and self.sheet_job.terminal and self.pending_import is None:
                     self.cancel_sheet_load()
         except Exception as error:
             self.fail_score_load(str(error))
+        self.poll_score_raster()
         self.sheet_poll = self.root.after(50, self.poll_sheet)
+
+    def finish_score_import(self, sheet, prepared=None):
+        draw_sheet(self.canvas, sheet, self.COLORS["ink"], zoom=self.score_zoom / 100, prepared=prepared)
+        self.canvas.itemconfigure("document_title", fill=self.appearance.palette["text"])
+        self.sheet = sheet
+        self.score_file = self.pending_score
+        self.score_name.set(Path(self.score_file).name)
+        pages = len(sheet["pages"])
+        self.document_details.set(
+            f"{pages} page{'s' if pages != 1 else ''} | {sheet['note_count']} notes | Engraved score")
+        self.status.set("Score ready. Start matching when you're ready.")
+
+    def poll_score_raster(self):
+        if self.pending_raster is None:
+            return
+        work, sheet, width, keep_center = self.pending_raster
+        if not work.done():
+            return
+        self.pending_raster = None
+        if (sheet is not self.sheet or self.live_notes is not None
+                or width != self.current_score_width()):
+            return
+        try:
+            self.apply_score_layout(keep_center, work.result())
+        except Exception as error:
+            self.status.set(f"Could not redraw the score: {error}")
 
     def close_sheet_loader(self, event):
         if event.widget is self.root:
+            if self.raster_executor is not None:
+                self.raster_executor.shutdown(wait=False, cancel_futures=True)
+            self.score_drop.disable()
+            for job in self.entry_animations.values():
+                self.root.after_cancel(job)
+            self.entry_animations.clear()
             if self.live_timer is not None:
                 self.root.after_cancel(self.live_timer)
             if self.resize_pending is not None:
@@ -528,6 +640,8 @@ class MusicApp:
                 self.piano_directory.cleanup()
 
     def show_page(self, name):
+        if name != "score":
+            self.close_open_score()
         if name == "settings" and self.piano_panel is not None:
             self.close_piano()
         if self.active_page == "match" and name != "match" and self.match_window is not None:
@@ -537,18 +651,25 @@ class MusicApp:
         page = self.settings_page if name == "settings" else self.content
         for other in (self.content, self.settings_page):
             if other is not None and other is not page:
+                self.cancel_entry_animation(other)
                 other.pack_forget()
         if not page.winfo_manager():
             page.pack(fill="both", expand=True)
+            if name == "settings":
+                self.animate_entry(page, lambda offset: page.pack_configure(pady=(offset, 0)))
         if name == "match":
             self.match_window.redraw_pointer(follow=True)
         if self.active_page != name:
+            previous_page = self.active_page
             self.active_page = name
-            for page_name, button in self.page_buttons.items():
-                button._cantatio_base_button_style = (
-                    "Selected.Nav.TButton" if page_name == name else "Nav.TButton"
-                )
-            self.appearance.apply()
+            for page_name in (previous_page, name):
+                button = self.page_buttons.get(page_name)
+                if button is None:
+                    continue
+                style = "Session.Nav.TButton" if page_name == "match" else "Nav.TButton"
+                button._cantatio_base_button_style = f"Selected.{style}" if page_name == name else style
+                self.appearance.style_widget(button)
+                self.sidebar_icon_updates[button](self.appearance.palette)
 
     def show_score(self):
         self.show_page("score")
@@ -572,35 +693,63 @@ class MusicApp:
             self.piano_panel.close_midi()
         from matching_ui import MatchWorkspace
         if self.match_panel is None:
-            self.match_panel, self.match_close_button = self.create_workspace_flyout(
-                "Match music", self.close_match_panel)
+            self.match_panel = self.create_workspace_flyout("Match music")
             self.match_window = MatchWorkspace(self.match_panel, self.score_file, score_canvas=self.canvas)
             self.match_window.pack(fill="both", expand=True)
+            self.appearance.style_widget(self.match_panel)
         elif self.score_file != self.match_window.score_file:
             self.match_window.load_score(self.score_file)
         self.show_page("match")
         self.show_workspace_flyout(self.match_panel, self.match_button)
 
     def close_match_panel(self):
+        self.cancel_entry_animation(self.match_panel)
         self.match_panel.place_forget()
 
-    def create_workspace_flyout(self, title, close):
+    def create_workspace_flyout(self, title):
         panel = tk.Frame(self.body, bg=self.COLORS["surface"],
                          highlightthickness=1, highlightbackground=self.COLORS["border"])
         header = ttk.Frame(panel, padding=(10, 4))
         header.pack(fill="x")
-        ttk.Label(header, text=title, font=(UI_FONT, 10, "bold")).pack(side="left")
-        button = ttk.Button(header, text="×", width=3, command=close)
-        button.pack(side="right")
-        return panel, button
+        panel.header_label = ttk.Label(header, text=title, font=(UI_FONT, 10, "bold"))
+        panel.header_label.pack(side="left")
+        return panel
 
     def show_workspace_flyout(self, panel, anchor):
-        self.body.update_idletasks()
+        self.cancel_entry_animation(panel)
         self.place_workspace_flyout(panel, anchor)
+        self.entry_animations[panel] = self.root.after_idle(self.finish_showing_flyout, panel, anchor)
+
+    def finish_showing_flyout(self, panel, anchor):
+        self.entry_animations.pop(panel, None)
+        if not panel.winfo_manager():
+            return
+        self.place_workspace_flyout(panel, anchor)
+        self.animate_entry(panel, lambda offset: panel.header_label.pack_configure(padx=(offset, 0)))
         panel.lift()
 
+    def cancel_entry_animation(self, widget):
+        job = self.entry_animations.pop(widget, None)
+        if job is not None:
+            self.root.after_cancel(job)
+
+    def animate_entry(self, widget, update_position):
+        self.cancel_entry_animation(widget)
+        start = monotonic()
+
+        def frame():
+            remaining = max(0, 1 - (monotonic() - start) / 0.12)
+            update_position(round(9 * remaining ** 3))
+            if remaining:
+                self.entry_animations[widget] = self.root.after(15, frame)
+            else:
+                self.entry_animations.pop(widget, None)
+
+        frame()
+
     def reposition_workspace_flyouts(self, event):
-        for panel, anchor in ((self.match_panel, self.match_button), (self.piano_flyout, self.piano_button)):
+        for panel, anchor in ((self.match_panel, self.match_button), (self.piano_flyout, self.piano_button),
+                              (self.open_score_panel, self.open_button)):
             if panel is not None and panel.winfo_manager():
                 self.place_workspace_flyout(panel, anchor)
 
@@ -609,10 +758,11 @@ class MusicApp:
         button_right = anchor.winfo_rootx() + anchor.winfo_width()
         x = button_right - self.body.winfo_rootx() - margin
         y = anchor.winfo_rooty() - self.body.winfo_rooty() + 4
-        width = min(panel.winfo_reqwidth(), max(1, self.body.winfo_width() - 2 * margin))
+        requested_width = panel.winfo_reqwidth()
+        width = min(requested_width, max(1, self.body.winfo_width() - 2 * margin))
         x = max(margin, min(x, self.body.winfo_width() - width - margin))
         y = max(margin, min(y, self.body.winfo_height() - panel.winfo_reqheight() - margin))
-        panel.place(x=x, y=y, width=width)
+        panel.place(x=x, y=y, width=width if requested_width > 1 else "")
 
     def toggle_piano(self):
         from piano import PianoPanel
@@ -621,22 +771,26 @@ class MusicApp:
             self.close_piano()
             return
         self.show_score()
+        self.close_open_score()
         first_open = self.piano_panel is None
         if first_open:
-            self.piano_flyout, _ = self.create_workspace_flyout("Piano", self.close_piano)
+            self.piano_flyout = self.create_workspace_flyout("Piano")
             self.piano_panel = PianoPanel(self.piano_flyout, self.begin_live_piano, self.add_live_note,
                                           self.load_piano_recording, self.save_sheet)
             self.piano_panel.pack(fill="both", expand=True)
-            self.appearance.apply()
-        self.piano_panel.refresh_midi(auto_connect=first_open)
+            self.appearance.style_widget(self.piano_flyout)
+        if not self.piano_panel.midi_devices_scanned or (
+                self.piano_panel.midi_preference and self.piano_panel.midi_port is None):
+            self.piano_panel.refresh_midi(auto_connect=not self.piano_panel.midi_devices_scanned)
         if self.piano_panel.midi_port is not None and not self.piano_panel.recording:
             self.piano_panel.auto_record = True
-            self.piano_panel.midi_status.set("Play a MIDI note to start recording.")
         self.show_workspace_flyout(self.piano_flyout, self.piano_button)
         self.canvas.focus_set()
 
     def close_piano(self):
         self.piano_panel.auto_record = False
+        self.piano_panel.cancel_midi_scan()
+        self.cancel_entry_animation(self.piano_flyout)
         self.piano_flyout.place_forget()
 
     def begin_live_piano(self):

@@ -8,8 +8,23 @@ from tkinter import ttk
 def configure_theme(root):
     from appearance import get_appearance
     appearance = get_appearance(root)
-    appearance.apply()
+    if not appearance.configured:
+        appearance.apply()
     return appearance
+
+
+def pack_status_label(parent, variable, wraplength):
+    label = ttk.Label(parent, textvariable=variable, wraplength=wraplength)
+
+    def update(*_):
+        if variable.get():
+            label.pack(anchor="w", pady=(4, 0))
+        else:
+            label.pack_forget()
+
+    trace = variable.trace_add("write", update)
+    label.bind("<Destroy>", lambda _: variable.trace_remove("write", trace))
+    update()
 
 
 class ImportErrorBanner(tk.Frame):

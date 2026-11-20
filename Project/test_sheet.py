@@ -159,6 +159,7 @@ class SheetTests(unittest.TestCase):
             while time.monotonic() < deadline:
                 self.root.update()
                 if (app.render_width != previous_width and app.resize_pending is None
+                        and app.pending_raster is None
                         and app.canvas.find_withtag("score_page")):
                     break
                 time.sleep(.01)

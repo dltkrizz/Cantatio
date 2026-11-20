@@ -17,15 +17,32 @@ class NavigationTests(unittest.TestCase):
     def tearDown(self):
         self.root.destroy()
 
+    def test_open_score_waits_for_add_file(self):
+        with (
+            patch("test.filedialog.askopenfilename", return_value="score.musicxml") as choose,
+            patch.object(self.app, "load_score") as load,
+        ):
+            self.app.open_button.invoke()
+            choose.assert_not_called()
+            self.assertEqual(self.app.open_score_panel.winfo_manager(), "place")
+            self.app.add_score_button.invoke()
+            choose.assert_called_once()
+            load.assert_called_once_with("score.musicxml")
+            self.assertFalse(self.app.open_score_panel.winfo_manager())
+
     def test_playhead_and_midi_note_update_during_recording(self):
         port = Mock()
-        port.iter_pending.return_value = [Message("note_on", note=60, velocity=80)]
+        port.iter_pending.return_value = []
         with patch("mido.get_input_names", return_value=["Keyboard"]), patch("mido.open_input", return_value=port):
             self.app.toggle_piano()
+            ready = tk.BooleanVar(self.root)
+            self.root.after(80, lambda: ready.set(True))
+            self.root.wait_variable(ready)
         panel = self.app.piano_panel
         self.assertEqual(panel.midi_device.get(), "Keyboard")
         self.assertEqual(self.app.piano_flyout.winfo_manager(), "place")
         panel.after_cancel(panel.midi_poll_job)
+        port.iter_pending.return_value = [Message("note_on", note=60, velocity=80)]
         with patch.object(PianoSound, "press"):
             panel.poll_midi()
         self.assertTrue(panel.recording)
@@ -96,7 +113,10 @@ class NavigationTests(unittest.TestCase):
         match.redraw_pointer()
         pointer, = self.app.canvas.find_withtag("score_pointer")
         self.assertEqual(self.app.canvas.coords(pointer), [190.5, 175])
-        self.app.match_close_button.invoke()
+        self.assertEqual(match.status.get(), "")
+        self.assertFalse(any(child.winfo_class() == "TProgressbar" for child in match.winfo_children()))
+        self.assertFalse(any(child.winfo_class() == "TButton" for child in panel.winfo_children()[0].winfo_children()))
+        self.app.match_button.invoke()
         self.root.update()
         self.assertFalse(panel.winfo_ismapped())
         self.assertTrue(self.app.canvas.find_withtag("score_pointer"))

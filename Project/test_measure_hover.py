@@ -31,6 +31,7 @@ class MeasureHoverTests(unittest.TestCase):
         x1, y1, x2, y2 = hover.regions[0]["bounds"]
         hover.motion(SimpleNamespace(x=(x1 + x2) / 2 - self.app.canvas.canvasx(0),
                                      y=(y1 + y2) / 2 - self.app.canvas.canvasy(0)))
+        self.root.update_idletasks()
         self.assertEqual(hover.active, 0)
         self.assertEqual(len(self.app.canvas.find_withtag("measure_hover")), 1)
         highlighted = ImageTk.getimage(hover.photo).convert("RGB")
@@ -44,8 +45,10 @@ class MeasureHoverTests(unittest.TestCase):
         hover = self.app.canvas.measure_hover
         self.assertEqual(len(hover.regions), 16)
         hover.motion(SimpleNamespace(x=200, y=220))
+        self.root.update_idletasks()
         self.assertEqual(hover.active, 0)
         hover.motion(SimpleNamespace(x=400, y=220))
+        self.root.update_idletasks()
         self.assertEqual(hover.active, 1)
         self.app.canvas.yview_scroll(8, "units")
         self.root.update()
@@ -78,6 +81,7 @@ class MeasureHoverTests(unittest.TestCase):
             x1, y1, x2, y2 = hover.regions[index]["bounds"]
             hover.motion(SimpleNamespace(x=(x1 + x2) / 2 - self.app.canvas.canvasx(0),
                                          y=(y1 + y2) / 2 - self.app.canvas.canvasy(0)))
+            self.root.update_idletasks()
             self.assertEqual(hover.active, index)
             self.assertEqual(len(self.app.canvas.find_withtag("measure_hover")), 1)
 

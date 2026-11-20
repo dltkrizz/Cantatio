@@ -24,6 +24,7 @@ class Appearance:
         self.root = root
         self.path = Path(path) if path else SETTINGS_PATH
         self.listeners = []
+        self.configured = False
         self.settings_window = None
         self.theme_buttons = {}
         try:
@@ -45,7 +46,8 @@ class Appearance:
             self.selection.set(name)
         p = self.palette
         style = ttk.Style(self.root)
-        style.theme_use("clam")
+        if style.theme_use() != "clam":
+            style.theme_use("clam")
         style.configure(".", background=p["surface"], foreground=p["text"], font=(UI_FONT, 10))
         style.configure("TLabel", background=p["surface"], foreground=p["muted"])
         for key in ("TButton", "Action.TButton"):
@@ -63,6 +65,9 @@ class Appearance:
                             anchor="w", borderwidth=0, padding=(12, 10),
                             font=(UI_FONT, 10, "bold" if selected else "normal"))
             style.map(key, background=[("active", p["hover"])])
+        style.configure("Session.Nav.TButton", background=p["button"])
+        style.configure("Selected.Session.Nav.TButton", background=p["badge"],
+                        foreground=p["badge_text"], font=(UI_FONT, 10, "bold"))
         for key, background in (("Theme.TButton", p["button"]), ("Selected.Theme.TButton", p["badge"])):
             style.configure(key, background=background, foreground=p["text"], padding=(12, 20),
                             anchor="center", justify="center", font=(UI_FONT, 11), compound="top")
@@ -71,6 +76,9 @@ class Appearance:
         style.map("TCombobox", fieldbackground=[("readonly", p["surface"])],
                   foreground=[("readonly", p["text"])], selectbackground=[("readonly", p["button"])],
                   selectforeground=[("readonly", p["text"])])
+        style.configure("Device.TCombobox", bordercolor=p["border"], lightcolor=p["surface"],
+                        darkcolor=p["surface"], arrowsize=12)
+        style.map("Device.TCombobox", bordercolor=[("focus", p["muted"])])
         for key in ("TProgressbar", "Load.Horizontal.TProgressbar"):
             style.configure(key, background=p["accent"], troughcolor=p["button"], borderwidth=0,
                             lightcolor=p["accent"], darkcolor=p["accent"])
@@ -88,21 +96,41 @@ class Appearance:
         for key in ("TCheckbutton", "TRadiobutton"):
             style.configure(key, background=p["surface"], foreground=p["text"], padding=4)
             style.map(key, background=[("active", p["surface"])], foreground=[("active", p["text"])])
+        style.layout("InputMode.TRadiobutton", [
+            ("Button.border", {"sticky": "nswe", "children": [
+                ("Radiobutton.padding", {"sticky": "nswe", "children": [
+                    ("Radiobutton.focus", {"sticky": "nswe", "children": [
+                        ("Radiobutton.label", {"sticky": "nswe"})]})]})]})])
+        style.configure("InputMode.TRadiobutton", background=p["surface"], foreground=p["muted"],
+                        padding=(9, 5), borderwidth=0)
+        style.map("InputMode.TRadiobutton",
+                  background=[("disabled", p["surface"]), ("selected", p["button"]), ("active", p["hover"])],
+                  foreground=[("disabled", p["muted"]), ("selected", p["text"]), ("active", p["text"])])
+        style.configure("Tempo.TFrame", background=p["button"])
+        style.configure("TempoUnit.TLabel", background=p["button"], foreground=p["muted"], font=(UI_FONT, 8))
+        style.configure("TempoStep.TButton", background=p["button"], foreground=p["text"],
+                        padding=(5, 3), borderwidth=0)
+        style.map("TempoStep.TButton", background=[("active", "!disabled", p["hover"])],
+                  foreground=[("disabled", p["muted"])])
         self.root.option_add("*TCombobox*Listbox.background", p["surface"])
         self.root.option_add("*TCombobox*Listbox.foreground", p["text"])
         self.update_theme_cards()
         self._paint(self.root)
         for callback in list(self.listeners):
             callback(p)
+        self.configured = True
         if persist:
             # Replace atomically so a partial write cannot corrupt preferences.
             temporary = self.path.with_suffix(".tmp")
             temporary.write_text(json.dumps({"theme": self.name}, indent=2), encoding="utf-8")
             temporary.replace(self.path)
 
+    def style_widget(self, widget):
+        self._paint(widget)
+
     def _paint(self, widget):
         p = self.palette
-        if isinstance(widget, ttk.Button):
+        if isinstance(widget, ttk.Button) and str(widget.cget("style")) != "TempoStep.TButton":
             from rounded_buttons import configure_rounded_buttons
             if not hasattr(widget, "_cantatio_base_button_style"):
                 widget._cantatio_base_button_style = str(widget.cget("style")) or "TButton"
@@ -201,7 +229,8 @@ class Appearance:
         tk.Label(body, textvariable=feedback, bg="white", fg="#718096", wraplength=460,
                  justify="left", font=(UI_FONT, 10)).pack(anchor="w", pady=(24, 14))
         ttk.Button(body, text="Done", style="Primary.TButton", command=on_done or window.destroy).pack(anchor="e")
-        self.apply()
+        self.update_theme_cards()
+        self.style_widget(window)
         return window
 
 

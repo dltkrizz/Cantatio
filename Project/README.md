@@ -14,8 +14,8 @@ In the editor, open a score and click **Match music** to open the controls besid
 the sidebar button. Close the panel to keep following the score, then click
 **Match music** to reopen it. Start a live match or choose a performance file. A pointer marks
 the estimated position on the printed notes, and **Follow position** scrolls the
-sheet as you play. Use **Score view** to hide the controls and stop an active
-match. **Done** in Settings returns to the page you were using.
+sheet as you play. Use **Stop** to end an active match. **Done** in Settings
+returns to the page you were using.
 
 Run `Project/mai.py` to open the standalone matching workspace.
 
@@ -28,9 +28,10 @@ Score paper remains white for readability. In the editor, **Ctrl+,** opens Setti
 Move the pointer over a measure to darken that bar slightly. Hover feedback works
 on imported pages and the blank template, follows scrolling, and clears on leaving.
 
-In the editor, **Open score** automatically fills the sheet with the imported
-notes. A loading screen shows rendering progress and lets you cancel; cancelling
-or a failed import keeps your previous score. **Ctrl+O** opens a score and **Esc**
+In the editor, **Open score** opens an import panel. Click **Add file** or drop a
+MusicXML or MIDI file onto the app on Windows while the panel is open. A loading
+screen shows rendering progress and lets you cancel; cancelling or a failed
+import keeps your previous score. **Ctrl+O** opens the panel and **Esc**
 cancels an import. The document header shows the page and note counts when ready.
 Verovio engraves the original MusicXML with music glyphs, rhythmic spacing,
 beams, rests, chords, ties and multiple voices. All pages appear in the scrollable

@@ -8,7 +8,7 @@ from tkinter import filedialog, messagebox, ttk
 from matching_engine import Job, validate_match
 from canvas_scroll import bind_mousewheel
 from sheet_music import advance_score_pointer, draw_score_pointer
-from ui_components import LoadingOverlay, configure_theme
+from ui_components import LoadingOverlay, configure_theme, pack_status_label
 
 
 class MatchWorkspace(tk.Frame):
@@ -29,7 +29,7 @@ class MatchWorkspace(tk.Frame):
         self.input_type = tk.StringVar(value="MIDI")
         self.device = tk.StringVar(value="Default")
         self.score_name = tk.StringVar(value="Open a score to begin")
-        self.status = tk.StringVar(value="Ready")
+        self.status = tk.StringVar(value="" if score_canvas is not None else "Ready")
         self.device_status = tk.StringVar(value="Scanning devices...")
         self.position = tk.StringVar(value="Beat — | Elapsed 00:00")
         self.auto_follow = tk.BooleanVar(value=True)
@@ -41,11 +41,9 @@ class MatchWorkspace(tk.Frame):
         default = Path(__file__).with_name("score.musicxml")
         if score_file or (score_canvas is None and default.is_file()):
             self.load_score(score_file or default)
-        elif score_canvas is not None:
-            self.status.set("Open a score to start matching.")
         self._controls()
         self.appearance.subscribe(self, self._apply_plot_theme)
-        self.appearance.apply()
+        self.appearance.style_widget(self)
 
     def _build(self):
         embedded = self.score_canvas is not None
@@ -63,10 +61,16 @@ class MatchWorkspace(tk.Frame):
             ttk.Label(controls, textvariable=self.score_name).grid(row=0, column=1, columnspan=5, sticky="w")
         ttk.Label(controls, text="Input").grid(row=1, column=0, sticky="w", pady=(0 if embedded else 14, 4))
         ttk.Label(controls, text="Live input device").grid(row=1, column=1, sticky="w")
-        self.type_menu = ttk.Combobox(controls, textvariable=self.input_type, values=("MIDI", "Audio"), state="readonly", width=8)
-        self.type_menu.grid(row=2, column=0, padx=(0, 10))
-        self.type_menu.bind("<<ComboboxSelected>>", lambda _: self.refresh_devices())
-        self.device_menu = ttk.Combobox(controls, textvariable=self.device, values=("Default",), state="readonly", width=30)
+        methods = tk.Frame(controls, bg="white", highlightthickness=1)
+        methods.grid(row=2, column=0, sticky="w", padx=(0, 10))
+        self.input_buttons = {}
+        for method in ("MIDI", "Audio"):
+            button = ttk.Radiobutton(methods, text=method, value=method, variable=self.input_type,
+                                     style="InputMode.TRadiobutton", command=self.refresh_devices)
+            button.pack(side="left")
+            self.input_buttons[method] = button
+        self.device_menu = ttk.Combobox(controls, textvariable=self.device, values=("Default",),
+                                       state="readonly", width=27, style="Device.TCombobox")
         self.device_menu.grid(row=2, column=1, sticky="ew")
         self.refresh_button = ttk.Button(controls, text="Refresh", command=self.refresh_devices)
         self.refresh_button.grid(row=2, column=2, padx=6)
@@ -85,9 +89,7 @@ class MatchWorkspace(tk.Frame):
         if embedded:
             ttk.Checkbutton(actions, text="Follow position", variable=self.auto_follow,
                             command=self.resume_follow).pack(side="right")
-            self.progress = ttk.Progressbar(self, maximum=100, mode="determinate")
-            self.progress.pack(fill="x", pady=(5, 2))
-            ttk.Label(self, textvariable=self.status, wraplength=520).pack(anchor="w")
+            pack_status_label(self, self.status, 520)
             return
         bar = ttk.Frame(self, padding=(8, 10))
         bar.pack(fill="x")
@@ -145,7 +147,7 @@ class MatchWorkspace(tk.Frame):
         self.notes = []
         self._reset_position()
         if not path:
-            self.status.set("Open a score to start matching.")
+            self.status.set("")
             self._controls()
             return
         self.score_name.set(Path(path).name)
@@ -168,8 +170,9 @@ class MatchWorkspace(tk.Frame):
         self.refresh_button.configure(state="disabled" if running else "normal")
         if self.score_canvas is None:
             self.open_button.configure(state="disabled" if running else "normal")
-        for widget in (self.type_menu, self.device_menu):
-            widget.configure(state="disabled" if running else "readonly")
+        self.device_menu.configure(state="disabled" if running else "readonly")
+        for button in self.input_buttons.values():
+            button.configure(state="disabled" if running else "normal")
         for widget in (self.live_button, self.file_button):
             widget.configure(state="normal" if self.notes and not running and "score" not in self.jobs else "disabled")
         self.stop_button.configure(state="normal" if running else "disabled")
@@ -210,11 +213,11 @@ class MatchWorkspace(tk.Frame):
         self.beat = self.quarter = None
         self.quarter_time = None
         self.wrong_note = False
-        self.progress["value"] = 0
         self._update_position()
         if self.score_canvas is not None:
             self.redraw_pointer()
         else:
+            self.progress["value"] = 0
             self.canvas.delete("cursor")
             self.canvas.itemconfigure("note", fill=self.appearance.palette["note"])
 
@@ -277,10 +280,10 @@ class MatchWorkspace(tk.Frame):
 
     def _show_beat(self, beat):
         self.beat = beat
-        span = self.end_beat - self.first_beat
-        self.progress["value"] = max(0, min(100, 100 * (beat - self.first_beat) / max(span, 0.001)))
         if self.score_canvas is not None:
             return
+        span = self.end_beat - self.first_beat
+        self.progress["value"] = max(0, min(100, 100 * (beat - self.first_beat) / max(span, 0.001)))
         self.canvas.delete("cursor")
         x = self._x(beat)
         self.canvas.create_line(x, 28, x, self.roll_height, fill=self.appearance.palette["accent"], width=3, tags="cursor")

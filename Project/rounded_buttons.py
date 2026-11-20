@@ -12,6 +12,8 @@ def configure_rounded_buttons(root, style, palette, theme, parent_background=Non
         "Primary.TButton": ("accent", "accent"),
         "Nav.TButton": ("surface", "hover"),
         "Selected.Nav.TButton": ("badge", "hover"),
+        "Session.Nav.TButton": ("button", "hover"),
+        "Selected.Session.Nav.TButton": ("badge", "hover"),
         "Theme.TButton": ("button", "hover"),
         "Selected.Theme.TButton": ("badge", "hover"),
     }

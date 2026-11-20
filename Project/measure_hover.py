@@ -1,11 +1,12 @@
 """Measure hit testing and a subtle, notation-preserving hover tint."""
+from collections import OrderedDict
 import math
 import re
 import xml.etree.ElementTree as ET
 
 
 def measure_bounds(svg, width, height, note_centers=None):
-    root = ET.fromstring(svg)
+    root = svg if isinstance(svg, ET.Element) else ET.fromstring(svg)
     regions = []
 
     def visit(element, sx, sy, tx, ty, viewport, measure=None):
@@ -70,6 +71,7 @@ class MeasureHover:
         self.photo = None
         self.pointer = None
         self.pending = None
+        self.photos = OrderedDict()
         canvas.bind("<Motion>", self.motion, add=True)
         canvas.bind("<Leave>", self.leave, add=True)
         canvas.bind("<Destroy>", self.destroy, add=True)
@@ -78,12 +80,12 @@ class MeasureHover:
             def scrolled(first, last, original=previous):
                 if original:
                     canvas.tk.call(*canvas.tk.splitlist(original), first, last)
-                if self.pending is None:
-                    self.pending = canvas.after_idle(self.refresh)
+                self.schedule_refresh()
             canvas.configure(**{option: scrolled})
 
     def set_regions(self, regions):
         self.clear()
+        self.photos.clear()
         self.regions = regions
 
     def clear(self):
@@ -93,7 +95,11 @@ class MeasureHover:
 
     def motion(self, event):
         self.pointer = (event.x, event.y)
-        self.refresh()
+        self.schedule_refresh()
+
+    def schedule_refresh(self):
+        if self.pending is None:
+            self.pending = self.canvas.after_idle(self.refresh)
 
     def leave(self, event=None):
         self.pointer = None
@@ -115,10 +121,16 @@ class MeasureHover:
         region = self.regions[match]
         x1, y1, x2, y2 = region["bounds"]
         if "image" in region:
-            from PIL import ImageEnhance, ImageTk
-            ox, oy = region["origin"]
-            crop = region["image"].crop((x1 - ox, y1 - oy, x2 - ox, y2 - oy)).convert("RGB")
-            self.photo = ImageTk.PhotoImage(ImageEnhance.Brightness(crop).enhance(.94), master=self.canvas)
+            if match not in self.photos:
+                from PIL import ImageEnhance, ImageTk
+                ox, oy = region["origin"]
+                crop = region["image"].crop((x1 - ox, y1 - oy, x2 - ox, y2 - oy)).convert("RGB")
+                self.photos[match] = ImageTk.PhotoImage(
+                    ImageEnhance.Brightness(crop).enhance(.94), master=self.canvas)
+                if len(self.photos) > 12:
+                    self.photos.popitem(last=False)
+            self.photos.move_to_end(match)
+            self.photo = self.photos[match]
             self.canvas.create_image(x1, y1, image=self.photo, anchor="nw", tags="measure_hover")
         else:
             item = self.canvas.create_rectangle(x1, y1, x2, y2, fill="#e8edf3", outline="", tags="measure_hover")
