@@ -237,21 +237,22 @@ class PianoPanel(ttk.Frame):
                         command=lambda: self.adjust_tempo(5))
         up.pack(side="left")
         self.tempo_controls = (down, self.tempo, up)
-        self.record_button = ttk.Button(controls, text="Record", command=self.toggle_recording)
+        self.record_button = ttk.Button(controls, text="Record", command=self.toggle_recording,
+                                        style="Compact.TButton")
         self.record_button.pack(side="left")
         self.save_button = ttk.Button(controls, text="Save MusicXML", state="disabled",
-                                      command=lambda: self.on_save(self.recording_xml))
+                                      command=lambda: self.on_save(self.recording_xml), style="Compact.TButton")
         self.save_button.pack(side="left", padx=5)
         midi = ttk.Frame(self)
         midi.pack(fill="x", pady=(4, 0))
         ttk.Label(midi, text="MIDI input").pack(side="left")
-        ttk.Button(midi, text="Refresh", command=self.refresh_midi).pack(side="right")
+        ttk.Button(midi, text="Refresh", command=self.refresh_midi, style="Compact.TButton").pack(side="right")
         self.midi_menu = ttk.Combobox(midi, textvariable=self.midi_device, values=("Off",),
                                      state="readonly", width=14, style="Device.TCombobox")
         self.midi_menu.pack(side="left", fill="x", expand=True, padx=5)
         self.midi_menu.bind("<<ComboboxSelected>>", self.connect_midi)
         pack_status_label(self, self.midi_status, 320)
-        pack_status_label(self, self.message, 520)
+        pack_status_label(self, self.message, 395)
         root = self.winfo_toplevel()
         root.bind("<KeyPress>", self.key_press, add=True)
         root.bind("<KeyRelease>", self.key_release, add=True)
@@ -385,7 +386,8 @@ class PianoPanel(ttk.Frame):
         for source in list(self.held):
             if source[0] == "midi":
                 self.release(source)
-        self.midi_device.set("Off")
+        if self.midi_device.get() != "Off":
+            self.midi_device.set("Off")
 
     def press(self, source, pitch, *, at=None):
         if source in self.held:

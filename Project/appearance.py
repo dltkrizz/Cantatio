@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import ttk
 
 SETTINGS_PATH = Path(__file__).with_name(".cantatio-settings.json")
+TEXT_SIZES = {"Small": -2, "Medium": 0, "Big": 2}
 THEMES = {
     "Light": dict(workspace="#eef1f6", surface="#fbfcfe", text="#19243a", muted="#56647b",
                   header="#19243a", accent="#4056ca", accent_text="#ffffff", border="#dce2ec",
@@ -13,9 +14,9 @@ THEMES = {
     "Dark": dict(workspace="#191b23", surface="#232631", text="#eef0f7", muted="#adb4c8",
                  header="#14161d", accent="#b4bfff", accent_text="#212c61", border="#363b4c",
                  button="#303545", hover="#404861", badge="#343d62", badge_text="#d6deff", note="#b4bfff"),
-    "Midnight": dict(workspace="#101525", surface="#181f32", text="#edf0ff", muted="#a6b2d0",
-                     header="#0d1120", accent="#a9b5ff", accent_text="#1a2350", border="#2b3653",
-                     button="#232d47", hover="#334166", badge="#2d3964", badge_text="#d2dbff", note="#a9b5ff"),
+    "Midnight": dict(workspace="#0f1323", surface="#171e30", text="#f4f5ff", muted="#8b97c4",
+                     header="#0c101e", accent="#a9b5ff", accent_text="#1a2350", border="#2b3653",
+                     button="#222a43", hover="#293452", badge="#333f64", badge_text="#e5eaff", note="#a9b5ff"),
 }
 
 
@@ -27,14 +28,24 @@ class Appearance:
         self.configured = False
         self.settings_window = None
         self.theme_buttons = {}
+        self.text_size_buttons = {}
+        settings = {}
         try:
             settings = json.loads(self.path.read_text(encoding="utf-8"))
             name = settings.get("theme", "Light") if isinstance(settings, dict) else "Light"
+        except FileNotFoundError:
+            name = "Midnight"
         except (OSError, ValueError):
             name = "Light"
         self.name = name if name in THEMES else "Light"
         self.palette = THEMES[self.name]
         self.selection = tk.StringVar(master=root, value=self.name)
+        size = settings.get("text_size") if isinstance(settings, dict) else None
+        self.text_size = tk.StringVar(master=root,
+                                      value=size if isinstance(size, str) and size in TEXT_SIZES else "Medium")
+
+    def ui_font(self, size, *modifiers):
+        return (UI_FONT, size + TEXT_SIZES[self.text_size.get()], *modifiers)
 
     def apply(self, name=None, persist=False):
         ensure_ui_fonts(self.root)
@@ -48,29 +59,37 @@ class Appearance:
         style = ttk.Style(self.root)
         if style.theme_use() != "clam":
             style.theme_use("clam")
-        style.configure(".", background=p["surface"], foreground=p["text"], font=(UI_FONT, 10))
+        style.configure(".", background=p["surface"], foreground=p["text"], font=self.ui_font(10))
         style.configure("TLabel", background=p["surface"], foreground=p["muted"])
         for key in ("TButton", "Action.TButton"):
             style.configure(key, background=p["button"], foreground=p["text"], borderwidth=0,
-                            padding=(14, 8), font=(UI_FONT, 10))
+                            padding=(14, 8), font=self.ui_font(10))
             style.map(key, background=[("disabled", p["button"]), ("active", p["hover"])],
                       foreground=[("disabled", p["muted"])])
         style.configure("Primary.TButton", background=p["accent"], foreground=p["accent_text"],
-                        borderwidth=0, padding=(18, 8), font=(UI_FONT, 10, "bold"))
+                        borderwidth=0, padding=(18, 8), font=self.ui_font(10, "bold"))
         style.map("Primary.TButton", background=[("disabled", p["button"]), ("active", p["accent"])],
                   foreground=[("disabled", p["muted"])])
+        for key in ("Compact.TButton", "Compact.Primary.TButton"):
+            style.configure(key, padding=(8, 7), font=self.ui_font(9))
+        style.configure("ScoreZoom.TLabel", font=self.ui_font(9))
+        style.configure("ScoreStatus.TLabel", foreground=p["badge_text"], font=self.ui_font(8, "bold"),
+                        padding=(7, 3))
         for key, background in (("Nav.TButton", p["surface"]), ("Selected.Nav.TButton", p["badge"])):
             selected = key == "Selected.Nav.TButton"
             style.configure(key, background=background, foreground=p["badge_text"] if selected else p["text"],
-                            anchor="w", borderwidth=0, padding=(12, 10),
-                            font=(UI_FONT, 10, "bold" if selected else "normal"))
+                            anchor="w", borderwidth=0,
+                            padding=(2 if self.text_size.get() == "Big" else 5, 8),
+                            font=self.ui_font(8 if self.text_size.get() == "Big" else 9))
             style.map(key, background=[("active", p["hover"])])
-        style.configure("Session.Nav.TButton", background=p["button"])
+        style.configure("Session.Nav.TButton", background=p["surface"])
         style.configure("Selected.Session.Nav.TButton", background=p["badge"],
-                        foreground=p["badge_text"], font=(UI_FONT, 10, "bold"))
+                        foreground=p["badge_text"])
+        from rounded_buttons import configure_workspace_surfaces
+        configure_workspace_surfaces(self.root, style, p, self.name)
         for key, background in (("Theme.TButton", p["button"]), ("Selected.Theme.TButton", p["badge"])):
-            style.configure(key, background=background, foreground=p["text"], padding=(12, 20),
-                            anchor="center", justify="center", font=(UI_FONT, 11), compound="top")
+            style.configure(key, background=background, foreground=p["text"], padding=(12, 16),
+                            anchor="center", justify="center", font=self.ui_font(11), compound="top")
         style.configure("TCombobox", fieldbackground=p["surface"], background=p["button"],
                         foreground=p["text"], arrowcolor=p["text"], padding=6)
         style.map("TCombobox", fieldbackground=[("readonly", p["surface"])],
@@ -107,7 +126,7 @@ class Appearance:
                   background=[("disabled", p["surface"]), ("selected", p["button"]), ("active", p["hover"])],
                   foreground=[("disabled", p["muted"]), ("selected", p["text"]), ("active", p["text"])])
         style.configure("Tempo.TFrame", background=p["button"])
-        style.configure("TempoUnit.TLabel", background=p["button"], foreground=p["muted"], font=(UI_FONT, 8))
+        style.configure("TempoUnit.TLabel", background=p["button"], foreground=p["muted"], font=self.ui_font(8))
         style.configure("TempoStep.TButton", background=p["button"], foreground=p["text"],
                         padding=(5, 3), borderwidth=0)
         style.map("TempoStep.TButton", background=[("active", "!disabled", p["hover"])],
@@ -115,6 +134,7 @@ class Appearance:
         self.root.option_add("*TCombobox*Listbox.background", p["surface"])
         self.root.option_add("*TCombobox*Listbox.foreground", p["text"])
         self.update_theme_cards()
+        self.update_text_size_cards()
         self._paint(self.root)
         for callback in list(self.listeners):
             callback(p)
@@ -122,7 +142,8 @@ class Appearance:
         if persist:
             # Replace atomically so a partial write cannot corrupt preferences.
             temporary = self.path.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"theme": self.name}, indent=2), encoding="utf-8")
+            temporary.write_text(json.dumps({"theme": self.name, "text_size": self.text_size.get()},
+                                            indent=2), encoding="utf-8")
             temporary.replace(self.path)
 
     def style_widget(self, widget):
@@ -130,10 +151,20 @@ class Appearance:
 
     def _paint(self, widget):
         p = self.palette
-        if isinstance(widget, ttk.Button) and str(widget.cget("style")) != "TempoStep.TButton":
+        if "font" in widget.keys():
+            if not hasattr(widget, "_appearance_font"):
+                parts = self.root.tk.splitlist(str(widget.cget("font")))
+                widget._appearance_font = parts[1:] if len(parts) >= 2 and parts[0] == UI_FONT else ()
+            if widget._appearance_font:
+                size, *modifiers = widget._appearance_font
+                font = self.ui_font(int(size), *modifiers)
+                if self.root.tk.splitlist(str(widget.cget("font"))) != tuple(map(str, font)):
+                    widget.configure(font=font)
+        current_style = str(widget.cget("style")) if isinstance(widget, ttk.Button) else None
+        if current_style is not None and current_style != "TempoStep.TButton":
             from rounded_buttons import configure_rounded_buttons
             if not hasattr(widget, "_cantatio_base_button_style"):
-                widget._cantatio_base_button_style = str(widget.cget("style")) or "TButton"
+                widget._cantatio_base_button_style = current_style or "TButton"
             parent = widget.master
             style = ttk.Style(self.root)
             if "background" in parent.keys():
@@ -143,7 +174,8 @@ class Appearance:
                 parent_color = style.lookup(parent_style or "TFrame", "background") or p["surface"]
             rounded_style = configure_rounded_buttons(self.root, style, p, self.name,
                                                       parent_color, widget._cantatio_base_button_style)
-            widget.configure(style=rounded_style)
+            if current_style != rounded_style:
+                widget.configure(style=rounded_style)
         background = {"white": p["surface"], "#ffffff": p["surface"], "#edf1f7": p["workspace"],
                       "#17243a": p["header"], "#e8f5ef": p["badge"], "#e7f0ed": p["button"],
                       "#fff5f3": "#fff5f3" if self.name == "Light" else "#412c35"}
@@ -169,6 +201,10 @@ class Appearance:
                 widget.configure(**changes)
             if isinstance(widget, tk.Canvas):
                 widget.itemconfigure("document_title", fill=p["text"])
+                if widget.find_withtag("page_shadow"):
+                    from sheet_music import page_shadow_color
+                    for depth in range(1, 8):
+                        widget.itemconfigure(f"page_shadow_{depth}", fill=page_shadow_color(widget, depth))
         for child in widget.winfo_children():
             self._paint(child)
 
@@ -186,7 +222,7 @@ class Appearance:
             button._cantatio_base_button_style = "Selected.Theme.TButton" if selected else "Theme.TButton"
             if not hasattr(button, "_theme_icon"):
                 button._theme_icon = theme_preview(self.root, THEMES[name])
-            button.configure(text=f"\n{name} mode\n{'Selected' if selected else ' '}",
+            button.configure(text=f"{name} mode",
                              image=button._theme_icon, compound="top")
 
     def open_settings(self, parent=None):
@@ -201,23 +237,37 @@ class Appearance:
         frame.place(x=0, y=0, relwidth=1, relheight=1)
         frame.lift()
 
+    def update_text_size_cards(self):
+        from theme_icons import text_size_preview
+        for index, (size, button) in enumerate(self.text_size_buttons.items()):
+            if not button.winfo_exists():
+                continue
+            selected = size == self.text_size.get()
+            button._cantatio_base_button_style = "Selected.Theme.TButton" if selected else "Theme.TButton"
+            if getattr(button, "_preview_theme", None) != self.name:
+                button._size_preview = text_size_preview(self.root, index, self.palette)
+                button._preview_theme = self.name
+            button.configure(image=button._size_preview, text=size)
+
     def build_settings(self, parent, on_done=None):
         window = tk.Frame(parent, bg="white")
         self.settings_window = window
-        body = tk.Frame(window, bg="white", padx=30, pady=26)
+        body = tk.Frame(window, bg="white", padx=30, pady=16)
         body.pack(fill="both", expand=True)
-        tk.Label(body, text="Appearance", bg="white", fg="#17243a", font=(UI_FONT, 21, "bold")).pack(anchor="w")
-        tk.Label(body, text="Pick what feels comfortable to you.", bg="white", fg="#718096",
-                 font=(UI_FONT, 11)).pack(anchor="w", pady=(8, 24))
-        feedback = tk.StringVar(master=window, value="Changes apply instantly and are saved automatically.")
-        def choose(name):
-            if name == self.name:
-                return
+        tk.Label(body, text="Appearance", bg="white", fg="#17243a", font=(UI_FONT, 21, "bold")).pack(anchor="w", pady=(0, 12))
+        feedback = tk.Label(body, bg="white", fg="#718096", wraplength=460, justify="left")
+
+        def apply_setting(name=None):
             try:
                 self.apply(name, persist=True)
-                feedback.set(f"{name} theme saved.")
+                feedback.pack_forget()
             except OSError:
-                feedback.set("Theme applied, but settings could not be saved to disk.")
+                feedback.configure(text="Settings could not be saved to disk.")
+                feedback.pack(anchor="w", before=done)
+
+        def choose(name):
+            if name != self.name:
+                apply_setting(name)
         self.theme_buttons = {}
         cards = ttk.Frame(body)
         cards.pack(fill="x", pady=(0, 4))
@@ -226,10 +276,27 @@ class Appearance:
             button = ttk.Button(cards, style="Theme.TButton", command=lambda value=name: choose(value))
             button.grid(row=0, column=column, sticky="nsew", padx=(0, 10) if column < 2 else 0)
             self.theme_buttons[name] = button
-        tk.Label(body, textvariable=feedback, bg="white", fg="#718096", wraplength=460,
-                 justify="left", font=(UI_FONT, 10)).pack(anchor="w", pady=(24, 14))
-        ttk.Button(body, text="Done", style="Primary.TButton", command=on_done or window.destroy).pack(anchor="e")
+        tk.Label(body, text="Text size", bg="white", fg="#17243a",
+                 font=(UI_FONT, 21, "bold")).pack(anchor="w", pady=(12, 12))
+        sizes = ttk.Frame(body)
+        sizes.pack(fill="x")
+        self.text_size_buttons = {}
+
+        def choose_size(size):
+            if size != self.text_size.get():
+                self.text_size.set(size)
+                apply_setting()
+
+        for column, size in enumerate(TEXT_SIZES):
+            sizes.columnconfigure(column, weight=1, uniform="text-size-cards")
+            button = ttk.Button(sizes, style="Theme.TButton", compound="top",
+                                command=lambda value=size: choose_size(value))
+            button.grid(row=0, column=column, sticky="nsew", padx=(0, 10) if column < 2 else 0)
+            self.text_size_buttons[size] = button
+        done = ttk.Button(body, text="Done", style="Primary.TButton", command=on_done or window.destroy)
+        done.pack(anchor="e", pady=(12, 0))
         self.update_theme_cards()
+        self.update_text_size_cards()
         self.style_widget(window)
         return window
 

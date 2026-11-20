@@ -29,10 +29,19 @@ Move the pointer over a measure to darken that bar slightly. Hover feedback work
 on imported pages and the blank template, follows scrolling, and clears on leaving.
 
 In the editor, **Open score** opens an import panel. Click **Add file** or drop a
-MusicXML or MIDI file onto the app on Windows while the panel is open. A loading
+MusicXML, MIDI, PDF, or scan image onto the app on Windows while the panel is open. A loading
 screen shows rendering progress and lets you cancel; cancelling or a failed
 import keeps your previous score. **Ctrl+O** opens the panel and **Esc**
-cancels an import. The document header shows the page and note counts when ready.
+closes it or cancels the active import. The right sidebar shows the page and note counts.
+
+PDF and image recognition runs on your computer with Audiveris. Install the
+Windows console package, or set `CANTATIO_AUDIVERIS` to the full path to
+`Audiveris.exe`. Cantatio also detects an engine extracted under
+`Project/.tools/audiveris`. Supported scan formats include PDF, PNG, JPEG,
+TIFF, BMP, and WebP. After import, review the recognized notes, then use
+**Save MusicXML** in the right sidebar to export the score.
+[Audiveris releases](https://github.com/Audiveris/audiveris/releases)
+
 Verovio engraves the original MusicXML with music glyphs, rhythmic spacing,
 beams, rests, chords, ties and multiple voices. All pages appear in the scrollable
 sheet. MIDI is converted to written notation first; use MusicXML when you have it

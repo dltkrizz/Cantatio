@@ -2,7 +2,8 @@
 import math
 import multiprocessing as mp
 from pathlib import Path
-from queue import Empty
+from queue import Empty, SimpleQueue
+from threading import Thread
 import time
 
 SCORE_SUFFIXES = {".musicxml", ".xml", ".mxl", ".mid", ".midi"}
@@ -115,13 +116,24 @@ def error_message(error):
     return message or type(error).__name__
 
 
-def run_job(connection, kind, options):
+def run_job(connection, kind, options, cancelled=None):
     """Child owns the stream, so Stop also releases idle device listeners."""
     try:
-        if kind == "sheet":
+        if kind in {"sheet", "scan"}:
             from sheet_music import load_sheet
-            connection.send(("sheet", load_sheet(options["path"], include_svg=False,
-                progress=lambda value: connection.send(("progress", value)))))
+
+            def progress(value):
+                connection.send(("progress", value))
+
+            path = options["path"]
+            if kind == "scan":
+                from score_recognition import recognize_score
+
+                source, path = path, options["target"]
+                recognize_score(source, path, progress, cancelled)
+                if cancelled.is_set():
+                    return
+            connection.send(("sheet", load_sheet(path, include_svg=False, progress=progress)))
         elif kind == "score":
             connection.send(("score", load_notes(options["path"])))
         elif kind == "devices":
@@ -170,9 +182,36 @@ def run_job(connection, kind, options):
                 connection.send(("beat", last_beat))
             connection.send(("complete", last_beat))
     except Exception as error:
-        connection.send(("error", error_message(error)))
+        if cancelled is None or not cancelled.is_set():
+            connection.send(("error", error_message(error)))
     finally:
         connection.close()
+
+
+class MidiDeviceScan:
+    """List MIDI inputs without starting a Windows process on the UI thread."""
+    def __init__(self):
+        self.results = SimpleQueue()
+        self.terminal = False
+        Thread(target=self.scan, daemon=True).start()
+
+    def scan(self):
+        try:
+            self.results.put(("devices", list_devices("midi")))
+        except Exception as error:
+            self.results.put(("error", error_message(error)))
+
+    def poll(self):
+        try:
+            event = self.results.get_nowait()
+        except Empty:
+            return []
+        self.terminal = True
+        return [event]
+
+    def close(self):
+        # A superseded scan has a private queue, so its late result is ignored.
+        self.terminal = True
 
 
 class Job:
@@ -180,7 +219,8 @@ class Job:
     def __init__(self, kind, **options):
         context = mp.get_context("spawn")
         self.connection, sender = context.Pipe(duplex=False)
-        self.process = context.Process(target=run_job, args=(sender, kind, options), daemon=True)
+        self.cancelled = context.Event() if kind == "scan" else None
+        self.process = context.Process(target=run_job, args=(sender, kind, options, self.cancelled), daemon=True)
         try:
             self.process.start()
         except Exception:
@@ -219,6 +259,9 @@ class Job:
         return events
 
     def close(self):
+        if self.cancelled is not None and self.process.is_alive():
+            self.cancelled.set()
+            self.process.join(timeout=0.2)
         if self.process.is_alive():
             self.process.terminate()
         self.process.join(timeout=0.2)

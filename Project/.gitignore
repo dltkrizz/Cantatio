@@ -4,3 +4,4 @@
 /.cantatio-settings.json
 /.pytest_cache/
 /.git-clean-index-*
+/.tools/

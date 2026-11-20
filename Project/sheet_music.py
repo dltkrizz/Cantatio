@@ -149,6 +149,19 @@ def score_display_width(viewport, zoom):
     return round(min(PAGE_WIDTH, max(160, viewport - 48)) * zoom)
 
 
+def page_shadow_color(canvas, depth):
+    rgb = canvas.winfo_rgb(canvas.cget("background"))
+    opacity = (8 - depth) * .04
+    return "#" + "".join(f"{round(channel / 257 * (1 - opacity)):02x}" for channel in rgb)
+
+
+def draw_page_shadow(canvas, left, top, right, bottom):
+    for depth in range(7, 0, -1):
+        canvas.create_rectangle(left + 2, top + 2, right + depth, bottom + depth,
+                                fill=page_shadow_color(canvas, depth), outline="",
+                                tags=("page_shadow", f"page_shadow_{depth}"))
+
+
 def prepare_sheet_images(sheet, width):
     from PIL import Image
 
@@ -188,7 +201,7 @@ def draw_sheet(canvas, sheet, ink="#17243a", *, zoom=1, prepared=None):
         width, height = page_images[number - 1].size
         ratio = width / page["width"]
         left = (scroll_width - width) // 2
-        canvas.create_rectangle(left + 5, y + 5, left + width + 5, y + height + 5, fill="#dbe2eb", outline="")
+        draw_page_shadow(canvas, left, y, left + width, y + height)
         canvas.create_image(left, y, anchor="nw", image=image, tags=("score_page", f"page_{number}"))
         if number == 1:
             canvas.create_text(left + width / 2, y + 58 * ratio, text=sheet["title"],

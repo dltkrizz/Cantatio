@@ -2,7 +2,7 @@ from pathlib import Path
 import tempfile
 import tkinter as tk
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from appearance import Appearance, THEMES
 from test import MusicApp
@@ -30,6 +30,40 @@ class AppearanceTests(unittest.TestCase):
         self.path.write_text("invalid json")
         self.assertEqual(Appearance(self.root, self.path).name, "Light")
 
+    def test_settings_text_size_updates_labels_and_persists_with_theme(self):
+        app = MusicApp(self.root)
+        label = app.sidebar.winfo_children()[0]
+        medium = int(self.root.tk.splitlist(label.cget("font"))[1])
+        app.appearance.apply("Dark", persist=True)
+        app.open_settings()
+        choices = app.appearance.text_size_buttons
+        for choice, expected_size in (("Big", medium + 2), ("Small", medium - 2), ("Medium", medium)):
+            choices[choice].invoke()
+            self.assertTrue(choices[choice].cget("image"))
+            self.assertEqual(choices[choice].cget("text").strip(), choice)
+            self.assertEqual(choices[choice]._cantatio_base_button_style, "Selected.Theme.TButton")
+            self.assertEqual(int(self.root.tk.splitlist(label.cget("font"))[1]), expected_size)
+            saved = Appearance(self.root, self.path)
+            self.assertEqual(saved.text_size.get(), choice)
+            self.assertEqual(saved.name, "Dark")
+
+    def test_reusing_a_rounded_variant_does_not_reconfigure_the_theme(self):
+        from tkinter import ttk
+        from rounded_buttons import configure_rounded_buttons
+
+        theme = Appearance(self.root, self.path)
+        theme.apply("Midnight")
+        style = ttk.Style(self.root)
+        style.layout = Mock(wraps=style.layout)
+        style.configure = Mock(wraps=style.configure)
+        style.map = Mock(wraps=style.map)
+        first = configure_rounded_buttons(self.root, style, theme.palette, theme.name, base_style="Session.Nav.TButton")
+        second = configure_rounded_buttons(self.root, style, theme.palette, theme.name, base_style="Session.Nav.TButton")
+        self.assertEqual(first, second)
+        style.layout.assert_called_once()
+        style.configure.assert_called_once()
+        style.map.assert_called_once()
+
     def test_settings_selection_saves_and_updates_existing_editor(self):
         from tkinter import ttk
         app = MusicApp(self.root)
@@ -53,8 +87,8 @@ class AppearanceTests(unittest.TestCase):
         self.assertTrue(all(str(button["compound"]) == "top" for button in buttons.values()))
         buttons["Dark"].invoke()
         self.assertEqual(app.appearance.name, "Dark")
-        self.assertIn("Selected", buttons["Dark"]["text"])
-        self.assertNotIn("Selected", buttons["Light"]["text"])
+        self.assertEqual(buttons["Dark"]._cantatio_base_button_style, "Selected.Theme.TButton")
+        self.assertEqual(buttons["Light"]._cantatio_base_button_style, "Theme.TButton")
         self.assertEqual(Appearance(self.root, self.path).name, "Dark")
         buttons["Light"].invoke()
         self.assertEqual(app.appearance.name, "Light")

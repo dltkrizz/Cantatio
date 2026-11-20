@@ -1,6 +1,7 @@
 """Antialiased appearance icons, independent of symbol-font availability."""
 import math
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageTk
+from ui_fonts import FONT_FOLDER
 
 
 def sidebar_icon(root, name, color):
@@ -61,6 +62,20 @@ def theme_icon(root, name, color):
     image = Image.new("RGBA", mask.size, color)
     image.putalpha(mask)
     return ImageTk.PhotoImage(image.resize((size, size), Image.Resampling.LANCZOS), master=root)
+
+
+def text_size_preview(root, index, palette):
+    scale = 4
+    image = Image.new("RGBA", (112 * scale, 80 * scale))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle((0, 0, 447, 319), radius=20, fill=palette["workspace"],
+                           outline=palette["border"], width=4)
+    font = ImageFont.truetype(str(FONT_FOLDER / "RobotoSlab-Bold.ttf"), (24, 34, 44)[index] * scale)
+    draw.text((56 * scale, 44 * scale), "Aa", font=font, anchor="mm", fill=palette["text"])
+    draw.line((26 * scale, 65 * scale, 86 * scale, 65 * scale), fill=palette["border"], width=4)
+    draw.line((26 * scale, 65 * scale, (40 + 14 * index) * scale, 65 * scale),
+              fill=palette["accent"], width=8)
+    return ImageTk.PhotoImage(image.resize((112, 80), Image.Resampling.LANCZOS), master=root)
 
 
 def theme_preview(root, palette):

@@ -2,13 +2,14 @@ from ui_fonts import UI_FONT
 from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 from time import monotonic
 from tkinter import filedialog, messagebox, ttk
 from canvas_scroll import bind_mousewheel
 from matching_engine import Job, SCORE_SUFFIXES
 from file_drop import FileDrop
-from sheet_music import draw_sheet, live_note_image, prepare_sheet_images, score_display_width
+from score_recognition import SCAN_SUFFIXES
+from sheet_music import draw_page_shadow, draw_sheet, live_note_image, prepare_sheet_images, score_display_width
 from measure_hover import get_measure_hover
 from logo_font import logo_font
 from ui_components import LoadingOverlay, ImportErrorBanner, configure_theme
@@ -22,7 +23,7 @@ class MusicApp:
         "muted": "#718096",
         "surface": "#ffffff",
         "workspace": "#edf1f7",
-        "line": "#35445b",
+        "line": "#748198",
         "border": "#dfe5ed",
     }
 
@@ -60,7 +61,12 @@ class MusicApp:
         self.zoom_label = tk.StringVar(value="100%")
         self.sheet_job = None
         self.pending_score = None
+        self.pending_recognized_score = None
+        self.scan_directory = None
+        self.recognized_score = None
         self.resize_pending = None
+        self.resize_finish = None
+        self.live_resize_active = False
         self.render_width = None
         self.raster_executor = None
         self.pending_raster = None
@@ -71,28 +77,33 @@ class MusicApp:
         self.chrome = WindowChrome(self.root)
         self.chrome.fit_initial_window(1280, 840)
         self.create_title_bar()
-        body = self.body = tk.Frame(self.root, bg=self.COLORS["workspace"])
+        body = tk.Frame(self.root, bg=self.COLORS["workspace"], highlightthickness=0)
         body.pack(fill="both", expand=True)
-        body.bind("<Configure>", self.reposition_workspace_flyouts, add=True)
         self.create_sidebar(body)
-        self.page_host = tk.Frame(body, bg=self.COLORS["workspace"])
+        self.page_host = tk.Frame(body, bg=self.COLORS["workspace"], highlightthickness=0)
         self.page_host.pack(side="left", fill="both", expand=True)
-        self.content = tk.Frame(self.page_host, bg=self.COLORS["workspace"])
+        self.content = tk.Frame(self.page_host, bg=self.COLORS["workspace"], highlightthickness=0)
         self.content.pack(fill="both", expand=True)
         self.create_document_sidebar()
         self.create_workspace()
-        self.draw_template()
+        self.setup_sidebar_resize(body)
+        self.document_sidebar.lift()
+        self.chrome.clip_workspace_siblings(self.workspace, self.canvas)
         self.sheet_poll = self.root.after(50, self.poll_sheet)
         self.root.bind("<Destroy>", self.close_sheet_loader, add=True)
+        self.root.bind("<ButtonPress-1>", self.dismiss_workspace_flyouts, add=True)
         self.root._cantatio_settings_handler = self.open_settings
         self.appearance.apply()
+        self.draw_template()
 
     def create_title_bar(self):
-        bar = tk.Frame(self.root, bg=self.COLORS["ink"])
+        bar = self.title_bar = tk.Frame(self.root, bg=self.COLORS["ink"], height=56, highlightthickness=0)
         bar.pack(fill="x")
+        bar.pack_propagate(False)
         title = tk.Label(bar, text="cantatio.", bg=self.COLORS["ink"], fg="white",
-                         font=logo_font(self.root, 16), padx=16, pady=2)
-        title.pack(side="left")
+                         font=logo_font(self.root, -44), padx=12, pady=0,
+                         borderwidth=0, highlightthickness=0)
+        title.pack(side="left", fill="y")
         self.chrome.make_draggable(bar)
         self.chrome.make_draggable(title)
         self.close_title_button = self.create_title_button(bar, "×", self.root.destroy, close=True)
@@ -108,16 +119,16 @@ class MusicApp:
 
     def create_title_button(self, bar, icon, command, *, close=False):
         button = tk.Button(bar, text=icon, command=command, font=("Segoe UI Symbol", 11),
-                           width=2, padx=13, pady=2, borderwidth=0, highlightthickness=0,
+                           width=2, padx=10, pady=0, borderwidth=0, highlightthickness=0,
                            relief="flat", overrelief="flat")
-        button.pack(side="right", fill="y", padx=(0, 5) if close else 0, pady=2)
+        button.pack(side="right", fill="y", padx=(0, 5) if close else 0)
         hovered = False
 
         def apply_colors(palette):
             hover_bg = "#c42b1c" if close else palette["hover"]
             hover_fg = "#ffffff" if close else palette["text"]
-            button.configure(background=hover_bg if hovered else palette["button"],
-                             foreground=hover_fg if hovered else palette["text"],
+            button.configure(background=hover_bg if hovered else palette["header"],
+                             foreground=hover_fg if hovered else "#c7cedd",
                              activebackground=hover_bg, activeforeground=hover_fg)
 
         def set_hover(value):
@@ -152,12 +163,12 @@ class MusicApp:
 
     def create_sidebar(self, parent):
         dpi_scale = max(1, float(self.root.tk.call("tk", "scaling")) / (96 / 72))
-        sidebar = tk.Frame(parent, bg="white", width=round(190 * dpi_scale), padx=14, pady=18,
-                           highlightthickness=1, highlightbackground=self.COLORS["border"])
+        sidebar = self.sidebar = tk.Frame(parent, bg="white", width=round(112 * dpi_scale), padx=4, pady=10,
+                                          highlightthickness=0)
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
         tk.Label(sidebar, text="Workspace", bg="white", fg=self.COLORS["muted"],
-                 font=(UI_FONT, 10, "bold")).pack(anchor="w", padx=12, pady=(0, 9))
+                 font=(UI_FONT, 9, "bold")).pack(anchor="w", padx=6, pady=(0, 6))
 
         self.match_button = ttk.Button(sidebar, text="Match music", style="Session.Nav.TButton",
                                        command=self.open_match_workspace)
@@ -167,7 +178,7 @@ class MusicApp:
         self.piano_button.pack(fill="x", pady=2)
         self.open_button = ttk.Button(sidebar, text="Open score", style="Nav.TButton",
                                       command=self.open_score)
-        self.open_button.pack(fill="x", pady=(10, 2))
+        self.open_button.pack(fill="x", pady=2)
         new_button = ttk.Button(sidebar, text="New sheet", style="Nav.TButton", command=self.new_sheet)
         new_button.pack(fill="x", pady=2)
 
@@ -199,36 +210,88 @@ class MusicApp:
 
     def create_document_sidebar(self):
         viewport_scale = max(1, float(self.root.tk.call("tk", "scaling")) / (96 / 72))
-        panel = tk.Frame(self.content, bg="white", padx=12, pady=12,
-                         width=round(150 * viewport_scale),
-                         highlightthickness=1, highlightbackground=self.COLORS["border"])
+        panel = tk.Frame(self.content, bg="white", padx=7, pady=10,
+                         width=round(110 * viewport_scale), highlightthickness=0)
         panel.pack(side="right", fill="y")
         panel.pack_propagate(False)
         self.document_sidebar = panel
-        wrap = round(116 * viewport_scale)
+        wrap = round(110 * viewport_scale) - 14
         tk.Label(panel, textvariable=self.score_name, bg="white", fg=self.COLORS["ink"],
-                 font=(UI_FONT, 16, "bold"), anchor="w", wraplength=wrap,
+                 font=(UI_FONT, 12, "bold"), anchor="w", wraplength=wrap,
                  justify="left").pack(fill="x")
         tk.Label(panel, textvariable=self.document_details, bg="white", fg=self.COLORS["muted"],
                  font=(UI_FONT, 10), wraplength=wrap, justify="left").pack(anchor="w", pady=(5, 10))
-        tk.Label(panel, textvariable=self.document_state, bg="#e8f5ef", fg="#208369",
-                 font=(UI_FONT, 9, "bold"), padx=10, pady=4).pack(anchor="w")
+        ttk.Label(panel, textvariable=self.document_state, style="ScoreStatus.TLabel").pack(anchor="w")
         zoom = ttk.Frame(panel)
         zoom.pack(fill="x", pady=(16, 10))
-        ttk.Label(zoom, text="Score zoom").pack(anchor="w", pady=(0, 4))
-        ttk.Button(zoom, text="+", command=lambda: self.change_zoom(25)).pack(fill="x")
-        ttk.Button(zoom, textvariable=self.zoom_label,
+        ttk.Label(zoom, text="Score zoom", style="ScoreZoom.TLabel").pack(anchor="w", pady=(0, 4))
+        ttk.Button(zoom, text="+", style="Compact.TButton", command=lambda: self.change_zoom(25)).pack(fill="x")
+        ttk.Button(zoom, textvariable=self.zoom_label, style="Compact.TButton",
                    command=lambda: self.set_zoom(100)).pack(fill="x", pady=3)
-        ttk.Button(zoom, text="−", command=lambda: self.change_zoom(-25)).pack(fill="x")
+        ttk.Button(zoom, text="−", style="Compact.TButton", command=lambda: self.change_zoom(-25)).pack(fill="x")
         tk.Label(panel, textvariable=self.status, bg="white", fg=self.COLORS["muted"],
                  font=(UI_FONT, 10), wraplength=wrap, justify="left").pack(anchor="w")
+        self.export_recognized_button = ttk.Button(panel, text="Save MusicXML", command=self.save_recognized_score)
         grip = ttk.Sizegrip(panel)
-        grip.pack(side="bottom", anchor="se")
-        grip.bind("<ButtonPress-1>", lambda _: "break"
-                  if self.chrome.fullscreen or self.chrome.restored_geometry is not None else None)
+        grip.place(relx=1, rely=1, anchor="se", x=7, y=10)
+        self.chrome.bind_resize_grip(grip, self.begin_live_resize, self.finish_live_resize)
+
+    def setup_sidebar_resize(self, body):
+        panels = (self.sidebar, self.document_sidebar)
+        minimums = tuple(int(panel.cget("width")) for panel in panels)
+        preferred = list(minimums)
+        handle_width = 5
+        center_minimum = max(1, self.root.minsize()[0] - sum(minimums) - 2 * handle_width)
+        wrap_labels = [child for child in self.document_sidebar.winfo_children()
+                       if isinstance(child, tk.Label)]
+
+        def budget():
+            return max(sum(minimums), body.winfo_width() - center_minimum - 2 * handle_width)
+
+        def fit_sidebars(event=None):
+            available = budget() - sum(minimums)
+            extra = [width - minimum for width, minimum in zip(preferred, minimums)]
+            if sum(extra) > available:
+                left = round(available * extra[0] / sum(extra))
+                extra = [left, available - left]
+            for panel, minimum, growth in zip(panels, minimums, extra):
+                width = minimum + growth
+                if int(panel.cget("width")) != width:
+                    panel.configure(width=width)
+                    if panel is self.document_sidebar:
+                        for label in wrap_labels:
+                            label.configure(wraplength=width - 14)
+
+        for index, (panel, before, direction) in enumerate(
+            ((self.sidebar, self.page_host, 1), (self.document_sidebar, self.workspace, -1))
+        ):
+            handle = tk.Frame(panel.master, width=handle_width, cursor="sb_h_double_arrow",
+                              highlightthickness=0, borderwidth=0)
+            handle.pack(side=panel.pack_info()["side"], fill="y", before=before)
+            self.appearance.subscribe(handle, lambda palette, h=handle: h.configure(bg=palette["border"]))
+            drag = []
+
+            def start(event, i=index, state=drag):
+                preferred[:] = [int(sidebar.cget("width")) for sidebar in panels]
+                state[:] = [event.x_root, preferred[i]]
+
+            def move(event, i=index, sign=direction, state=drag):
+                if state:
+                    x, width = state
+                    limit = budget() - preferred[1 - i]
+                    preferred[i] = max(minimums[i], min(limit, width + sign * (event.x_root - x)))
+                    fit_sidebars()
+
+            def finish(event, state=drag):
+                state.clear()
+
+            handle.bind("<ButtonPress-1>", start)
+            handle.bind("<B1-Motion>", move)
+            handle.bind("<ButtonRelease-1>", finish)
+        body.bind("<Configure>", fit_sidebars, add=True)
 
     def create_workspace(self):
-        workspace = tk.Frame(self.content, bg=self.COLORS["workspace"])
+        workspace = tk.Frame(self.content, bg=self.COLORS["workspace"], highlightthickness=0)
         workspace.pack(fill="both", expand=True)
         self.workspace = workspace
         scrollbar = ttk.Scrollbar(
@@ -238,24 +301,34 @@ class MusicApp:
         )
         scrollbar.pack(side="right", fill="y")
         horizontal = ttk.Scrollbar(workspace, orient="horizontal", style="Workspace.Horizontal.TScrollbar")
-        horizontal.pack(side="bottom", fill="x")
+        viewport = tk.Frame(workspace, bg=self.COLORS["workspace"], highlightthickness=0)
+        viewport.pack(side="left", fill="both", expand=True)
+
+        def show_horizontal_scrollbar(first, last):
+            horizontal.set(first, last)
+            if self.score_zoom <= 100 or (float(first) <= 0 and float(last) >= 1):
+                if horizontal.winfo_manager():
+                    horizontal.pack_forget()
+            elif not horizontal.winfo_manager():
+                horizontal.pack(side="bottom", fill="x", before=viewport)
 
         self.canvas = tk.Canvas(
-            workspace,
+            viewport,
             bg=self.COLORS["workspace"],
             highlightthickness=0,
             yscrollcommand=scrollbar.set,
-            xscrollcommand=horizontal.set,
+            xscrollcommand=show_horizontal_scrollbar,
             yscrollincrement=24,
             xscrollincrement=24,
         )
-        self.canvas.pack(side="left", fill="both", expand=True)
+        self.canvas.place(x=0, y=0, relwidth=1, relheight=1)
         scrollbar.config(command=self.canvas.yview)
         horizontal.config(command=self.pan_score)
         bind_mousewheel(self.canvas, on_scroll=self.pause_score_follow)
         for sequence in ("<Control-MouseWheel>", "<Control-Button-4>", "<Control-Button-5>"):
             self.canvas.bind(sequence, self.zoom_score_wheel)
         self.canvas.bind("<Configure>", self.schedule_center_score, add=True)
+        self.canvas.bind("<Configure>", self.reposition_workspace_flyouts, add=True)
         self.import_error = ImportErrorBanner(workspace)
         self.loading_overlay = LoadingOverlay(workspace)
 
@@ -280,6 +353,9 @@ class MusicApp:
         x_view, y_view = self.canvas.xview(), self.canvas.yview()
         self.score_zoom = value
         self.zoom_label.set(f"{value}%")
+        if self.live_resize_active:
+            self.render_width = None
+            return
         if self.resize_pending is not None:
             self.root.after_cancel(self.resize_pending)
             self.resize_pending = None
@@ -312,17 +388,14 @@ class MusicApp:
             else Path(self.score_file).name if self.score_file else "Untitled score"
         )
 
-        # A subtle offset rectangle gives the page depth against the workspace.
+        page_bottom = 1380 + extra_height
+        draw_page_shadow(self.canvas, 70, 22, 1030, page_bottom)
         self.canvas.create_rectangle(
-            78, 30, 1038, 1150 + extra_height,
-            fill="#dbe2eb",
-            outline="",
-        )
-        self.canvas.create_rectangle(
-            70, 22, 1030, 1142 + extra_height,
-            fill=self.COLORS["surface"],
+            70, 22, 1030, page_bottom,
+            fill="#fdfdfd",
             outline="#e1e6ed",
             width=1,
+            tags="blank_score_page",
         )
 
         self.canvas.create_text(
@@ -344,16 +417,15 @@ class MusicApp:
         hover.set_regions([{"bounds": (150 + bar * 202.5, top - 8, 150 + (bar + 1) * 202.5, top + 144)}
                            for top in staff_tops for bar in range(4)])
 
-        self.center_blank_score(1180 + extra_height)
+        self.center_blank_score(page_bottom + 24)
         if self.live_notes is not None:
             for pitch, tick in self.live_notes:
                 self.draw_live_note(pitch, tick)
 
     def center_blank_score(self, page_height):
         width = self.canvas.winfo_width() if self.canvas.winfo_width() > 1 else 1100
-        scale = min(1, max(0.2, (width - 32) / 1100))
-        scale *= self.score_zoom / 100
-        scroll_width = max(width, 1100 * scale + 32)
+        scale = score_display_width(width, self.score_zoom / 100) / 960
+        scroll_width = max(width, 960 * scale + 48)
         offset = (scroll_width - 1100 * scale) / 2
         self.blank_scale, self.blank_offset = scale, offset
         self.canvas.scale("all", 0, 0, scale, scale)
@@ -367,11 +439,40 @@ class MusicApp:
         self.canvas.xview_moveto(0)
 
     def schedule_center_score(self, event):
+        if self.live_resize_active:
+            if self.resize_finish is not None:
+                self.root.after_cancel(self.resize_finish)
+                self.resize_finish = self.root.after(120, self.commit_resize_layout)
+            return
         if event.width == self.render_width:
             return
         if self.resize_pending is not None:
             self.root.after_cancel(self.resize_pending)
         self.resize_pending = self.root.after(120, self.center_score)
+
+    def begin_live_resize(self, event):
+        self.live_resize_active = True
+        self.dismiss_workspace_flyouts(event)
+        # Keep existing score items while the viewport stretches or clips them.
+        if self.resize_finish is not None:
+            self.root.after_cancel(self.resize_finish)
+            self.resize_finish = None
+        if self.resize_pending is not None:
+            self.root.after_cancel(self.resize_pending)
+            self.resize_pending = None
+        if self.pending_raster is not None:
+            self.pending_raster[0].cancel()
+            self.pending_raster = None
+            self.render_width = None
+
+    def finish_live_resize(self):
+        self.resize_finish = self.root.after(120, self.commit_resize_layout)
+
+    def commit_resize_layout(self):
+        self.resize_finish = None
+        self.live_resize_active = False
+        if self.canvas.winfo_width() != self.render_width:
+            self.center_score()
 
     def center_score(self, keep_center=None):
         self.resize_pending = None
@@ -430,6 +531,10 @@ class MusicApp:
                     tags="staff_line",
                 )
 
+        if self.live_notes is None:
+            for y in (treble_top - line_gap, bottom + line_gap):
+                self.canvas.create_line(left + 10, y, left + 32, y, fill="#a9b3c0")
+
         for i in range(5):
             x = left + i * (right - left) / 4
             self.canvas.create_line(
@@ -451,12 +556,14 @@ class MusicApp:
         self.import_error.hide()
         self.sheet = None
         self.score_file = None
+        self.recognized_score = None
+        self.export_recognized_button.pack_forget()
         self.score_name.set("Untitled score")
         self.draw_template()
         self.document_details.set("Blank piano sheet")
         self.document_state.set("NO SCORE")
         self.canvas.yview_moveto(0)
-        self.status.set("Open a score to bring your sheet music into the workspace")
+        self.status.set("Open a score, then choose Match music")
 
     def open_score(self):
         if self.live_notes is not None:
@@ -479,21 +586,22 @@ class MusicApp:
             self.add_score_button.pack()
             self.appearance.style_widget(self.open_score_panel)
         accepts_drop = self.score_drop.enable()
-        self.drop_prompt.configure(text="Drop a MusicXML or MIDI file here" if accepts_drop
-                                   else "Choose a MusicXML or MIDI file")
-        self.show_workspace_flyout(self.open_score_panel, self.open_button)
+        self.drop_prompt.configure(text="Drop a score, PDF, or image here" if accepts_drop
+                                   else "Choose a score, PDF, or image")
+        self.show_workspace_flyout(self.open_score_panel)
 
     def close_open_score(self):
         if self.open_score_panel is not None:
             self.score_drop.disable()
             self.cancel_entry_animation(self.open_score_panel)
             self.open_score_panel.place_forget()
+            self.update_sidebar_selection()
 
     def receive_score_drop(self, path):
         if self.open_score_panel is None or not self.open_score_panel.winfo_manager():
             return
-        if not path or Path(path).suffix.lower() not in SCORE_SUFFIXES or not Path(path).is_file():
-            self.drop_prompt.configure(text="Drop one MusicXML or MIDI file.")
+        if not path or Path(path).suffix.lower() not in SCORE_SUFFIXES | SCAN_SUFFIXES or not Path(path).is_file():
+            self.drop_prompt.configure(text="Drop one score, PDF, or supported image.")
             return
         self.close_open_score()
         self.load_score(path)
@@ -504,7 +612,8 @@ class MusicApp:
             title="Choose a score file",
             initialdir=str(Path(__file__).resolve().parent),
             filetypes=[
-                ("Score files", "*.musicxml *.mxl *.xml *.mid *.midi"),
+                ("Scores, PDFs, and images", " ".join(f"*{suffix}" for suffix in sorted(SCORE_SUFFIXES | SCAN_SUFFIXES))),
+                ("PDF and image scans", " ".join(f"*{suffix}" for suffix in sorted(SCAN_SUFFIXES))),
                 ("All files", "*.*")
             ]
         )
@@ -522,7 +631,14 @@ class MusicApp:
         self.match_button.configure(state="disabled")
         self.loading_overlay.show(path, self.cancel_loading)
         try:
-            self.sheet_job = Job("sheet", path=self.pending_score)
+            if Path(path).suffix.lower() in SCAN_SUFFIXES:
+                if self.scan_directory is None:
+                    self.scan_directory = TemporaryDirectory(prefix="cantatio-scans-")
+                output = Path(mkdtemp(dir=self.scan_directory.name)) / "recognized.musicxml"
+                self.pending_recognized_score = str(output)
+                self.sheet_job = Job("scan", path=self.pending_score, target=self.pending_recognized_score)
+            else:
+                self.sheet_job = Job("sheet", path=self.pending_score)
         except Exception as error:
             self.fail_score_load(str(error))
 
@@ -541,6 +657,7 @@ class MusicApp:
             self.sheet_job.close()
             self.sheet_job = None
         self.pending_score = None
+        self.pending_recognized_score = None
         self.loading_overlay.hide()
         self.match_button.configure(state="normal")
         self.document_state.set("READY" if self.sheet else "NO SCORE")
@@ -567,7 +684,7 @@ class MusicApp:
         try:
             if self.pending_import is not None:
                 work, sheet, width = self.pending_import
-                if work.done():
+                if work.done() and not self.live_resize_active:
                     current_width = self.current_score_width()
                     if width == current_width:
                         self.finish_score_import(sheet, work.result())
@@ -579,7 +696,7 @@ class MusicApp:
                     if kind == "progress":
                         self.loading_overlay.update_progress(value)
                     elif kind == "sheet":
-                        if len(value["pages"]) > 1:
+                        if len(value["pages"]) > 1 or self.live_resize_active:
                             width = self.current_score_width()
                             self.pending_import = (self.prepare_score_raster(value, width), value, width)
                         else:
@@ -598,15 +715,21 @@ class MusicApp:
         draw_sheet(self.canvas, sheet, self.COLORS["ink"], zoom=self.score_zoom / 100, prepared=prepared)
         self.canvas.itemconfigure("document_title", fill=self.appearance.palette["text"])
         self.sheet = sheet
-        self.score_file = self.pending_score
-        self.score_name.set(Path(self.score_file).name)
+        self.recognized_score = self.pending_recognized_score
+        self.score_file = self.recognized_score or self.pending_score
+        self.score_name.set(Path(self.pending_score).name)
         pages = len(sheet["pages"])
         self.document_details.set(
             f"{pages} page{'s' if pages != 1 else ''} | {sheet['note_count']} notes | Engraved score")
-        self.status.set("Score ready. Start matching when you're ready.")
+        if self.recognized_score:
+            self.export_recognized_button.pack(fill="x", pady=(8, 0))
+            self.status.set("Scan converted. Review the recognized notes before matching.")
+        else:
+            self.export_recognized_button.pack_forget()
+            self.status.set("Score ready. Start matching when you're ready.")
 
     def poll_score_raster(self):
-        if self.pending_raster is None:
+        if self.live_resize_active or self.pending_raster is None:
             return
         work, sheet, width, keep_center = self.pending_raster
         if not work.done():
@@ -622,6 +745,9 @@ class MusicApp:
 
     def close_sheet_loader(self, event):
         if event.widget is self.root:
+            self.chrome.cancel_resize()
+            if self.resize_finish is not None:
+                self.root.after_cancel(self.resize_finish)
             if self.raster_executor is not None:
                 self.raster_executor.shutdown(wait=False, cancel_futures=True)
             self.score_drop.disable()
@@ -638,6 +764,8 @@ class MusicApp:
                 self.sheet_job = None
             if self.piano_directory is not None:
                 self.piano_directory.cleanup()
+            if self.scan_directory is not None:
+                self.scan_directory.cleanup()
 
     def show_page(self, name):
         if name != "score":
@@ -660,14 +788,21 @@ class MusicApp:
         if name == "match":
             self.match_window.redraw_pointer(follow=True)
         if self.active_page != name:
-            previous_page = self.active_page
             self.active_page = name
-            for page_name in (previous_page, name):
-                button = self.page_buttons.get(page_name)
-                if button is None:
-                    continue
-                style = "Session.Nav.TButton" if page_name == "match" else "Nav.TButton"
-                button._cantatio_base_button_style = f"Selected.{style}" if page_name == name else style
+            self.update_sidebar_selection()
+
+    def update_sidebar_selection(self):
+        selected = self.page_buttons.get(self.active_page)
+        for panel, anchor, _ in self.workspace_flyouts():
+            if panel is not None and panel.winfo_manager():
+                selected = anchor
+                break
+        for button in (self.match_button, self.piano_button, self.open_button, self.settings_button):
+            style = "Session.Nav.TButton" if button in (self.match_button, self.piano_button) else "Nav.TButton"
+            if button is selected:
+                style = f"Selected.{style}"
+            if button._cantatio_base_button_style != style:
+                button._cantatio_base_button_style = style
                 self.appearance.style_widget(button)
                 self.sidebar_icon_updates[button](self.appearance.palette)
 
@@ -700,33 +835,36 @@ class MusicApp:
         elif self.score_file != self.match_window.score_file:
             self.match_window.load_score(self.score_file)
         self.show_page("match")
-        self.show_workspace_flyout(self.match_panel, self.match_button)
+        self.show_workspace_flyout(self.match_panel)
 
     def close_match_panel(self):
         self.cancel_entry_animation(self.match_panel)
         self.match_panel.place_forget()
+        self.update_sidebar_selection()
 
     def create_workspace_flyout(self, title):
-        panel = tk.Frame(self.body, bg=self.COLORS["surface"],
-                         highlightthickness=1, highlightbackground=self.COLORS["border"])
-        header = ttk.Frame(panel, padding=(10, 4))
-        header.pack(fill="x")
+        panel = ttk.Frame(self.workspace, style="Flyout.TFrame", padding=5)
+        panel.bind("<Configure>", self.reposition_workspace_flyouts, add=True)
+        header = ttk.Frame(panel)
         panel.header_label = ttk.Label(header, text=title, font=(UI_FONT, 10, "bold"))
-        panel.header_label.pack(side="left")
+        header.configure(height=panel.header_label.winfo_reqheight() + 8)
+        header.pack(fill="x")
+        panel.header_label.place(x=10, rely=.5, anchor="w")
+        panel.lift()
         return panel
 
-    def show_workspace_flyout(self, panel, anchor):
+    def show_workspace_flyout(self, panel):
         self.cancel_entry_animation(panel)
-        self.place_workspace_flyout(panel, anchor)
-        self.entry_animations[panel] = self.root.after_idle(self.finish_showing_flyout, panel, anchor)
+        self.place_workspace_flyout(panel)
+        self.update_sidebar_selection()
+        self.entry_animations[panel] = self.root.after_idle(self.finish_showing_flyout, panel)
 
-    def finish_showing_flyout(self, panel, anchor):
+    def finish_showing_flyout(self, panel):
         self.entry_animations.pop(panel, None)
         if not panel.winfo_manager():
             return
-        self.place_workspace_flyout(panel, anchor)
-        self.animate_entry(panel, lambda offset: panel.header_label.pack_configure(padx=(offset, 0)))
-        panel.lift()
+        self.place_workspace_flyout(panel)
+        self.animate_entry(panel, lambda offset: panel.header_label.place_configure(x=10 + offset))
 
     def cancel_entry_animation(self, widget):
         job = self.entry_animations.pop(widget, None)
@@ -736,33 +874,50 @@ class MusicApp:
     def animate_entry(self, widget, update_position):
         self.cancel_entry_animation(widget)
         start = monotonic()
+        last_offset = None
 
         def frame():
+            nonlocal last_offset
             remaining = max(0, 1 - (monotonic() - start) / 0.12)
-            update_position(round(9 * remaining ** 3))
-            if remaining:
+            offset = round(9 * remaining ** 3)
+            if offset != last_offset:
+                update_position(offset)
+                last_offset = offset
+            if offset:
                 self.entry_animations[widget] = self.root.after(15, frame)
             else:
                 self.entry_animations.pop(widget, None)
 
         frame()
 
-    def reposition_workspace_flyouts(self, event):
-        for panel, anchor in ((self.match_panel, self.match_button), (self.piano_flyout, self.piano_button),
-                              (self.open_score_panel, self.open_button)):
-            if panel is not None and panel.winfo_manager():
-                self.place_workspace_flyout(panel, anchor)
+    def workspace_flyouts(self):
+        return (
+            (self.match_panel, self.match_button, self.close_match_panel),
+            (self.piano_flyout, self.piano_button, self.close_piano),
+            (self.open_score_panel, self.open_button, self.close_open_score),
+        )
 
-    def place_workspace_flyout(self, panel, anchor):
+    def dismiss_workspace_flyouts(self, event):
+        target = str(event.widget)
+        for panel, anchor, close in self.workspace_flyouts():
+            if panel is None or not panel.winfo_manager():
+                continue
+            if target != str(anchor) and target != str(panel) and not target.startswith(f"{panel}."):
+                close()
+
+    def reposition_workspace_flyouts(self, event):
+        for panel, _, _ in self.workspace_flyouts():
+            if panel is not None and panel.winfo_manager():
+                self.place_workspace_flyout(panel)
+
+    def place_workspace_flyout(self, panel):
         margin = 8
-        button_right = anchor.winfo_rootx() + anchor.winfo_width()
-        x = button_right - self.body.winfo_rootx() - margin
-        y = anchor.winfo_rooty() - self.body.winfo_rooty() + 4
         requested_width = panel.winfo_reqwidth()
-        width = min(requested_width, max(1, self.body.winfo_width() - 2 * margin))
-        x = max(margin, min(x, self.body.winfo_width() - width - margin))
-        y = max(margin, min(y, self.body.winfo_height() - panel.winfo_reqheight() - margin))
-        panel.place(x=x, y=y, width=width if requested_width > 1 else "")
+        available = max(1, self.canvas.winfo_width() - 2 * margin)
+        bounds = (margin, margin, available if requested_width > available else "")
+        if getattr(panel, "_flyout_bounds", None) != bounds or not panel.winfo_manager():
+            panel.place(x=bounds[0], y=bounds[1], width=bounds[2])
+            panel._flyout_bounds = bounds
 
     def toggle_piano(self):
         from piano import PianoPanel
@@ -784,14 +939,18 @@ class MusicApp:
             self.piano_panel.refresh_midi(auto_connect=not self.piano_panel.midi_devices_scanned)
         if self.piano_panel.midi_port is not None and not self.piano_panel.recording:
             self.piano_panel.auto_record = True
-        self.show_workspace_flyout(self.piano_flyout, self.piano_button)
-        self.canvas.focus_set()
+        self.show_workspace_flyout(self.piano_flyout)
+        focus = self.root.tk.call("focus")
+        if not focus or self.root.tk.call("winfo", "class", focus) in {
+                "Entry", "TEntry", "Spinbox", "TSpinbox", "Text", "TCombobox"}:
+            self.canvas.focus_set()
 
     def close_piano(self):
         self.piano_panel.auto_record = False
         self.piano_panel.cancel_midi_scan()
         self.cancel_entry_animation(self.piano_flyout)
         self.piano_flyout.place_forget()
+        self.update_sidebar_selection()
 
     def begin_live_piano(self):
         self.show_score()
@@ -891,9 +1050,19 @@ class MusicApp:
         self.show_score()
         self.load_score(path)
 
-    def save_sheet(self, data):
+    def save_recognized_score(self):
+        if self.recognized_score is None:
+            return
+        try:
+            data = Path(self.recognized_score).read_bytes()
+        except OSError as error:
+            messagebox.showerror("Could not read MusicXML", str(error), parent=self.root)
+            return
+        self.save_sheet(data, f"{Path(self.score_name.get()).stem}.musicxml")
+
+    def save_sheet(self, data, initialfile="Piano recording.musicxml"):
         filename = filedialog.asksaveasfilename(
-            parent=self.root, title="Save piano recording", initialfile="Piano recording.musicxml",
+            parent=self.root, title="Save MusicXML", initialfile=initialfile,
             defaultextension=".musicxml", filetypes=[("MusicXML score", "*.musicxml *.xml")],
         )
         if not filename:

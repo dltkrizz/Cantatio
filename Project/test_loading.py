@@ -11,6 +11,7 @@ from matching_ui import MatchWorkspace
 
 class FakeJob:
     def __init__(self, kind, **options):
+        self.kind, self.options = kind, options
         self.events = []
         self.terminal = False
         self.closed = False
@@ -99,6 +100,22 @@ class LoadingTests(unittest.TestCase):
         self.assertIs(self.app.sheet, sheet)
         self.assertIn("2 pages", self.app.document_details.get())
         self.assertFalse(self.app.loading_overlay.active)
+
+    def test_scan_uses_recognized_musicxml_for_matching_and_export(self):
+        self.app.load_score(self.path.with_suffix(".pdf"))
+        job = self.app.sheet_job
+        self.assertEqual(job.kind, "scan")
+        output = Path(job.options["target"])
+        data = self.path.read_bytes()
+        output.write_bytes(data)
+        with patch("test.draw_sheet"):
+            self.poll([("sheet", {"title": "Scan", "pages": [{}], "note_count": 4})])
+        self.assertEqual(self.app.score_name.get(), "score.pdf")
+        self.assertEqual(self.app.score_file, str(output))
+        self.assertEqual(self.app.export_recognized_button.winfo_manager(), "pack")
+        with patch.object(self.app, "save_sheet") as save:
+            self.app.export_recognized_button.invoke()
+            save.assert_called_once_with(data, "score.musicxml")
 
     def test_new_sheet_cancels_and_closing_releases_worker(self):
         self.app.load_score(self.path)

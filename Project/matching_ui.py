@@ -5,7 +5,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from matching_engine import Job, validate_match
+from matching_engine import Job, MidiDeviceScan, validate_match
 from canvas_scroll import bind_mousewheel
 from sheet_music import advance_score_pointer, draw_score_pointer
 from ui_components import LoadingOverlay, configure_theme, pack_status_label
@@ -61,7 +61,7 @@ class MatchWorkspace(tk.Frame):
             ttk.Label(controls, textvariable=self.score_name).grid(row=0, column=1, columnspan=5, sticky="w")
         ttk.Label(controls, text="Input").grid(row=1, column=0, sticky="w", pady=(0 if embedded else 14, 4))
         ttk.Label(controls, text="Live input device").grid(row=1, column=1, sticky="w")
-        methods = tk.Frame(controls, bg="white", highlightthickness=1)
+        methods = tk.Frame(controls, bg="white", highlightthickness=0)
         methods.grid(row=2, column=0, sticky="w", padx=(0, 10))
         self.input_buttons = {}
         for method in ("MIDI", "Audio"):
@@ -70,26 +70,28 @@ class MatchWorkspace(tk.Frame):
             button.pack(side="left")
             self.input_buttons[method] = button
         self.device_menu = ttk.Combobox(controls, textvariable=self.device, values=("Default",),
-                                       state="readonly", width=27, style="Device.TCombobox")
+                                       state="readonly", width=14 if embedded else 27, style="Device.TCombobox")
         self.device_menu.grid(row=2, column=1, sticky="ew")
-        self.refresh_button = ttk.Button(controls, text="Refresh", command=self.refresh_devices)
+        button_style = "Compact.TButton" if embedded else "TButton"
+        primary_style = "Compact.Primary.TButton" if embedded else "Primary.TButton"
+        self.refresh_button = ttk.Button(controls, text="Refresh", command=self.refresh_devices, style=button_style)
         self.refresh_button.grid(row=2, column=2, padx=6)
         actions = ttk.Frame(controls)
         actions.grid(row=4, column=0, columnspan=3, sticky="ew" if embedded else "w",
                      pady=(4 if embedded else 12, 0))
-        self.live_button = ttk.Button(actions, text="Start live", command=self.start_live, style="Primary.TButton")
+        self.live_button = ttk.Button(actions, text="Start live", command=self.start_live, style=primary_style)
         self.live_button.pack(side="left", padx=(0, 8))
-        self.file_button = ttk.Button(actions, text="Match file", command=self.match_file)
+        self.file_button = ttk.Button(actions, text="Match file", command=self.match_file, style=button_style)
         self.file_button.pack(side="left", padx=(0, 8))
-        self.stop_button = ttk.Button(actions, text="Stop", command=self.stop, state="disabled")
+        self.stop_button = ttk.Button(actions, text="Stop", command=self.stop, state="disabled", style=button_style)
         self.stop_button.pack(side="left")
-        ttk.Label(controls, textvariable=self.device_status, wraplength=520 if embedded else 750).grid(
+        ttk.Label(controls, textvariable=self.device_status, wraplength=395 if embedded else 750).grid(
             row=3, column=0, columnspan=6, sticky="w", pady=(2 if embedded else 8, 0))
         controls.columnconfigure(1, weight=1)
         if embedded:
             ttk.Checkbutton(actions, text="Follow position", variable=self.auto_follow,
                             command=self.resume_follow).pack(side="right")
-            pack_status_label(self, self.status, 520)
+            pack_status_label(self, self.status, 395)
             return
         bar = ttk.Frame(self, padding=(8, 10))
         bar.pack(fill="x")
@@ -115,7 +117,10 @@ class MatchWorkspace(tk.Frame):
     def _job(self, name, **options):
         self._close_job(name)
         try:
-            self.jobs[name] = Job(name, **options)
+            if name == "devices" and options["input_type"] == "midi":
+                self.jobs[name] = MidiDeviceScan()
+            else:
+                self.jobs[name] = Job(name, **options)
             return True
         except Exception as error:
             self.status.set(f"Could not start worker: {error}")
@@ -233,12 +238,12 @@ class MatchWorkspace(tk.Frame):
             self.redraw_pointer(follow=True)
 
     def stop(self, silent=False):
-        running = "match" in self.jobs
-        if running:
-            self._update_position()
+        if "match" not in self.jobs:
+            return
+        self._update_position()
         self._close_job("match")
         self.started = None
-        if running and not silent:
+        if not silent:
             self.status.set("Stopped. Start again to match from the beginning.")
         self._controls()
 
