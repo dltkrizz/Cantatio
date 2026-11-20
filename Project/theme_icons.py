@@ -3,6 +3,45 @@ import math
 from PIL import Image, ImageDraw, ImageTk
 
 
+def sidebar_icon(root, name, color):
+    """Small, theme-colored line icons for the workspace menu."""
+    size = max(16, round(16 * float(root.tk.call("tk", "scaling")) / (96 / 72)))
+    image = Image.new("RGBA", (80, 64))
+    draw = ImageDraw.Draw(image)
+
+    def line(points):
+        draw.line([(round(x * 4), round(y * 4)) for x, y in points],
+                  fill=color, width=5, joint="curve")
+
+    if name == "settings":
+        teeth = []
+        for index in range(32):
+            angle = index * math.tau / 32
+            radius = 6.6 if index % 4 in (1, 2) else 5.1
+            teeth.append((8 + radius * math.cos(angle), 8 + radius * math.sin(angle)))
+        line(teeth + teeth[:1])
+        draw.ellipse((24, 24, 40, 40), outline=color, width=5)
+    elif name == "match":
+        line([(1, 8), (4, 8), (6, 4), (9, 12), (11, 7), (15, 7)])
+    elif name == "piano":
+        line([(2, 3), (14, 3), (14, 13), (2, 13), (2, 3)])
+        for x in (6, 10):
+            line([(x, 3), (x, 13)])
+            draw.rectangle((x * 4 - 3, 13, x * 4 + 3, 32), fill=color)
+    elif name == "open":
+        line([(2, 12), (2, 4), (6, 4), (8, 6), (14, 6)])
+        line([(2, 12), (4, 7), (15, 7), (13, 12), (2, 12)])
+    else:
+        line([(4, 2), (10, 2), (13, 5), (13, 14), (4, 14), (4, 2)])
+        if name == "new":
+            line([(6, 9), (11, 9)])
+            line([(8.5, 6.5), (8.5, 11.5)])
+        else:
+            line([(6, 7), (11, 7)])
+            line([(6, 10), (11, 10)])
+    return ImageTk.PhotoImage(image.resize((round(size * 1.25), size), Image.Resampling.LANCZOS), master=root)
+
+
 def theme_icon(root, name, color):
     size = max(32, round(32 * float(root.tk.call("tk", "scaling")) / (96 / 72)))
     factor = 4

@@ -153,10 +153,14 @@ class SheetTests(unittest.TestCase):
         app.sheet = self.sheet
         app.score_name.set("Nocturne in E flat major, Op. 9 No. 2 - " * 4 + ".mxl")
         for width in (960, 1280):
+            previous_width = app.render_width
             self.root.geometry(f"{width}x700")
-            deadline = time.monotonic() + .3
+            deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
                 self.root.update()
+                if (app.render_width != previous_width and app.resize_pending is None
+                        and app.canvas.find_withtag("score_page")):
+                    break
                 time.sleep(.01)
             page = app.canvas.find_withtag("score_page")[0]
             left = app.canvas.coords(page)[0]

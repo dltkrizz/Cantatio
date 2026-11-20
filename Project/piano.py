@@ -6,15 +6,16 @@ import tkinter as tk
 from tkinter import ttk
 import xml.etree.ElementTree as ET
 
-from ui_fonts import UI_FONT
-
-
 KEYS = dict(zip("awsedftgyhujk", range(60, 73)))
 MEASURE = 16  # Four quarter-note beats, four ticks per beat.
 LENGTHS = ((16, "whole", False), (12, "half", True), (8, "half", False),
            (6, "quarter", True), (4, "quarter", False), (3, "eighth", True),
            (2, "eighth", False), (1, "16th", False))
 PITCHES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+
+def recording_tick(seconds, bpm):
+    return round(seconds * bpm / 15)
 
 
 def recording_xml(notes, bpm, title="Piano recording"):
@@ -29,11 +30,10 @@ def recording_xml(notes, bpm, title="Piano recording"):
     add(add(root, "work"), "work-title", title)
     add(add(add(root, "part-list"), "score-part", id="P1"), "part-name", "Piano")
     part = add(root, "part", id="P1")
-    ticks_per_second = bpm / 15
     chords = defaultdict(set)
     for pitch, start, end in notes:
-        onset = round(start * ticks_per_second)
-        release = max(onset + 1, round(end * ticks_per_second))
+        onset = recording_tick(start, bpm)
+        release = max(onset + 1, recording_tick(end, bpm))
         chords[onset, release].add(pitch)
 
     measures = defaultdict(lambda: defaultdict(list))
@@ -184,27 +184,28 @@ class PianoSound:
 
 
 class PianoPanel(ttk.Frame):
-    def __init__(self, parent, on_recorded, on_save, on_close):
+    def __init__(self, parent, on_start, on_note, on_recorded, on_save):
         super().__init__(parent, padding=(10, 6))
         self.on_recorded, self.on_save = on_recorded, on_save
+        self.on_start, self.on_note = on_start, on_note
         self.sound = PianoSound()
         self.recording = False
+        self.auto_record = False
         self.recording_xml = None
         self.bpm = tk.StringVar(value="100")
-        self.message = tk.StringVar(value="Play with A–K and W, E, T, Y, U.")
+        self.message = tk.StringVar(value="Use a MIDI keyboard or play with A S D F G H J K and W E T Y U.")
         self.held = {}
         self.release_jobs = {}
         self.starts = {}
         self.notes = []
         self.origin = None
-        self.buttons = {}
         self.midi_port = None
+        self.midi_preference = None
         self.midi_poll_job = None
         self.midi_device = tk.StringVar(value="Off")
         self.midi_status = tk.StringVar()
         controls = ttk.Frame(self)
         controls.pack(fill="x")
-        ttk.Button(controls, text="×", width=3, command=on_close).pack(side="right")
         ttk.Label(controls, text="Tempo").pack(side="left")
         self.tempo = ttk.Spinbox(controls, from_=30, to=240, width=4, textvariable=self.bpm)
         self.tempo.pack(side="left", padx=(5, 10))
@@ -222,36 +223,12 @@ class PianoPanel(ttk.Frame):
         self.midi_menu.pack(side="left", fill="x", expand=True, padx=5)
         self.midi_menu.bind("<<ComboboxSelected>>", self.connect_midi)
         ttk.Label(self, textvariable=self.midi_status, wraplength=320).pack(anchor="w")
-        keyboard = tk.Frame(self, bg="#17243a", height=90, width=300)
-        keyboard.pack(fill="x", pady=(5, 2))
-        for key, pitch in KEYS.items():
-            sharp = "#" in PITCHES[pitch % 12]
-            button = tk.Label(keyboard, text=key.upper(), takefocus=False, font=(UI_FONT, 10, "bold"),
-                              anchor="s", pady=4, relief="ridge", borderwidth=1)
-            self.buttons[pitch] = button
-            self.paint_key(pitch)
-            white_before = sum("#" not in PITCHES[value % 12] for value in range(60, pitch))
-            width = 1 / 8
-            button.place(relx=(white_before - 0.29 * sharp) * width, rely=0,
-                         relwidth=width * (0.58 if sharp else 1), relheight=0.61 if sharp else 1)
-            button.bind("<ButtonPress-1>", lambda _, p=pitch: self.press(("mouse", p), p))
-            button.bind("<ButtonRelease-1>", lambda _, p=pitch: self.release(("mouse", p)))
-        for pitch, button in self.buttons.items():
-            if "#" in PITCHES[pitch % 12]:
-                button.lift()
         ttk.Label(self, textvariable=self.message, wraplength=520).pack(anchor="w")
         root = self.winfo_toplevel()
         root.bind("<KeyPress>", self.key_press, add=True)
         root.bind("<KeyRelease>", self.key_release, add=True)
         root.bind("<FocusOut>", self.check_focus, add=True)
         self.bind("<Destroy>", self.destroy_panel, add=True)
-
-    def paint_key(self, pitch, active=False):
-        if pitch not in self.buttons:
-            return
-        sharp = "#" in PITCHES[pitch % 12]
-        self.buttons[pitch].configure(bg="#729cf7" if active else "#161e30" if sharp else "#fffffe",
-                                      fg="#fffffe" if sharp and not active else "#172439")
 
     def key_press(self, event):
         key = event.keysym.lower()
@@ -282,7 +259,7 @@ class PianoPanel(ttk.Frame):
                 if source[0] != "midi":
                     self.release(source)
 
-    def refresh_midi(self):
+    def refresh_midi(self, *, auto_connect=False):
         try:
             import mido
 
@@ -296,11 +273,18 @@ class PianoPanel(ttk.Frame):
         if self.midi_device.get() != "Off" and self.midi_device.get() not in ports:
             self.close_midi()
         self.midi_status.set("" if ports else "No MIDI input devices found.")
+        preferred = self.midi_preference if self.midi_preference in ports else None
+        if auto_connect and len(ports) == 1:
+            preferred = ports[0]
+        if preferred is not None and self.midi_port is None:
+            self.midi_device.set(preferred)
+            self.connect_midi()
 
     def connect_midi(self, event=None):
         name = self.midi_device.get()
         self.close_midi()
         if name == "Off":
+            self.midi_preference = None
             self.midi_status.set("")
             return
         try:
@@ -311,7 +295,9 @@ class PianoPanel(ttk.Frame):
             self.midi_status.set(f"Could not open MIDI input: {error}")
             return
         self.midi_device.set(name)
-        self.midi_status.set("")
+        self.midi_preference = name
+        self.auto_record = not self.recording
+        self.midi_status.set("Play a MIDI note to start recording." if self.auto_record else "")
         self.midi_poll_job = self.after(10, self.poll_midi)
 
     def poll_midi(self):
@@ -327,11 +313,18 @@ class PianoPanel(ttk.Frame):
 
     def handle_midi_message(self, message):
         if message.type == "note_on" and message.velocity:
-            self.press(("midi", message.channel, message.note), message.note)
+            source = ("midi", message.channel, message.note)
+            if self.auto_record and not self.recording:
+                now = time.monotonic()
+                if self.start_recording(now):
+                    self.press(source, message.note, at=now)
+                    return
+            self.press(source, message.note)
         elif message.type in ("note_on", "note_off"):
             self.release(("midi", message.channel, message.note))
 
     def close_midi(self):
+        self.auto_record = False
         if self.midi_poll_job is not None:
             self.after_cancel(self.midi_poll_job)
             self.midi_poll_job = None
@@ -343,19 +336,17 @@ class PianoPanel(ttk.Frame):
                 self.release(source)
         self.midi_device.set("Off")
 
-    def press(self, source, pitch):
+    def press(self, source, pitch, *, at=None):
         if source in self.held:
             return
         already_playing = pitch in self.held.values()
         self.held[source] = pitch
         if already_playing:
             return
-        now = time.monotonic()
+        now = time.monotonic() if at is None else at
         if self.recording:
-            if self.origin is None:
-                self.origin = now
             self.starts[pitch] = now - self.origin
-        self.paint_key(pitch, active=True)
+            self.on_note(pitch, recording_tick(self.starts[pitch], self.take_bpm))
         try:
             self.sound.press(pitch)
         except (OSError, ImportError) as error:
@@ -365,7 +356,6 @@ class PianoPanel(ttk.Frame):
         pitch = self.held.pop(source, None)
         if pitch is None or pitch in self.held.values():
             return
-        self.paint_key(pitch)
         self.sound.release(pitch)
         if pitch in self.starts:
             self.notes.append((pitch, self.starts.pop(pitch), time.monotonic() - self.origin))
@@ -380,23 +370,30 @@ class PianoPanel(ttk.Frame):
     def toggle_recording(self):
         if self.recording:
             self.finish_recording()
-            return
+        else:
+            self.start_recording(time.monotonic())
+
+    def start_recording(self, now):
         try:
             bpm = int(self.bpm.get())
             if not 30 <= bpm <= 240:
                 raise ValueError
         except ValueError:
             self.message.set("Enter a tempo between 30 and 240 BPM.")
-            return
+            return False
         self.take_bpm = bpm
         self.release_all()
         self.recording = True
+        self.auto_record = False
+        self.midi_status.set("")
         self.notes.clear()
-        self.origin = None
         self.tempo.configure(state="disabled")
         self.focus_set()
         self.record_button.configure(text="Stop recording")
-        self.message.set("Recording. Play the piano, then press Stop recording.")
+        self.message.set("Recording. Play along with the moving bar.")
+        self.origin = now
+        self.on_start()
+        return True
 
     def finish_recording(self):
         self.release_all()
@@ -405,15 +402,15 @@ class PianoPanel(ttk.Frame):
         self.record_button.configure(text="Record")
         if not self.notes:
             self.message.set("No notes were recorded.")
+            self.on_recorded(None)
             return
         self.recording_xml = recording_xml(self.notes, self.take_bpm)
         self.save_button.configure(state="normal")
-        self.message.set(f"Recorded {len(self.notes)} notes.")
+        self.message.set(f"Recorded {len(self.notes)} notes. Press Record to start another take.")
         self.on_recorded(self.recording_xml)
 
     def destroy_panel(self, event):
         if event.widget is self:
-            # The key widgets have already been destroyed at this point.
             self.held.clear()
             self.close_midi()
             self.sound.close()

@@ -77,6 +77,14 @@ class Appearance:
         for key in ("TScrollbar", "Workspace.Vertical.TScrollbar"):
             style.configure(key, background=p["button"], troughcolor=p["workspace"],
                             arrowcolor=p["muted"], bordercolor=p["workspace"])
+        for axis in ("Vertical", "Horizontal"):
+            key = f"Workspace.{axis}.TScrollbar"
+            style.layout(key, [(f"{axis}.Scrollbar.trough", {
+                "sticky": "nswe", "children": [(f"{axis}.Scrollbar.thumb", {"sticky": "nswe"})],
+            })])
+            style.configure(key, background=p["muted"], troughcolor=p["workspace"],
+                            lightcolor=p["muted"], darkcolor=p["muted"],
+                            bordercolor=p["workspace"], borderwidth=0, arrowsize=9, gripcount=0)
         for key in ("TCheckbutton", "TRadiobutton"):
             style.configure(key, background=p["surface"], foreground=p["text"], padding=4)
             style.map(key, background=[("active", p["surface"])], foreground=[("active", p["text"])])

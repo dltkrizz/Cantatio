@@ -206,6 +206,39 @@ def draw_sheet(canvas, sheet, ink="#17243a", *, zoom=1):
     canvas.score_staff_bounds = [region["bounds"] for region in regions]
 
 
+def live_note_image(scale, *, stem_up, sharp, ink):
+    """Render a smooth notehead, stem, and optional sharp on transparent paper."""
+    from PIL import Image, ImageDraw
+
+    width, height = max(1, round(42 * scale)), max(1, round(70 * scale))
+    factor = 4 * scale
+    image = Image.new("RGBA", (width * 4, height * 4))
+    cx, cy = image.width // 2, image.height // 2
+    draw = ImageDraw.Draw(image)
+
+    def line(x1, y1, x2, y2, thickness):
+        draw.line((cx + x1 * factor, cy + y1 * factor,
+                   cx + x2 * factor, cy + y2 * factor),
+                  fill=ink, width=max(1, round(thickness * factor)))
+
+    side = 1 if stem_up else -1
+    line(side * 5.6, 0, side * 5.6, -side * 29, 1.6)
+    if sharp:
+        for x in (-15, -11):
+            line(x, -10, x, 10, 1.1)
+        for y in (-3, 3):
+            line(-17.5, y + 1, -8.5, y - 1, 1.7)
+
+    size = max(3, round(20 * factor))
+    head = Image.new("RGBA", (size, size))
+    middle = size / 2
+    ImageDraw.Draw(head).ellipse((middle - 6.6 * factor, middle - 4 * factor,
+                                  middle + 6.6 * factor, middle + 4 * factor), fill=ink)
+    head = head.rotate(19, resample=Image.Resampling.BICUBIC)
+    image.alpha_composite(head, (cx - size // 2, cy - size // 2))
+    return image.resize((width, height), Image.Resampling.LANCZOS)
+
+
 def advance_score_pointer(canvas, quarter, elapsed):
     onsets = canvas.score_onsets
     next_index = bisect_right(onsets, quarter + 0.001)

@@ -39,10 +39,10 @@ to preserve the original notation.
 Use the mouse wheel to scroll the sheet vertically, or **Shift+wheel** horizontally.
 Zoom with **Ctrl+wheel** or the right sidebar’s **−** and **+** buttons. Click the
 percentage to reset to 100%. Press **F11** to toggle fullscreen in the editor.
-Open **Piano** from the toolbar to play using the on-screen keys or your computer
-keyboard. To play a MIDI keyboard, select its port under **MIDI input**. Choose
-a tempo, press **Record**, play, then press **Stop recording**
-to engrave the take. **Save MusicXML** exports the recorded notes, chords, and
+Open **Piano** from the left sidebar and choose a tempo. Select a keyboard under
+**MIDI input** and play a note to start the take, or press **Record** to start the
+playhead before playing. Notes appear on the score as you play. Press
+**Stop recording** to engrave the take. **Save MusicXML** exports the notes, chords, and
 rests. Recording snaps note timing to a sixteenth-note grid in 4/4.
 In the matching preview, the wheel scrolls time and **Shift+wheel** scrolls pitch.
 Manual scrolling switches off **Follow position**; re-enable it to follow the cursor.

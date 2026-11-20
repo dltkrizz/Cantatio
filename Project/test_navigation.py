@@ -1,7 +1,9 @@
 import tkinter as tk
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from mido import Message
+from piano import PianoSound
 from test import MusicApp
 from matching_ui import MatchWorkspace
 
@@ -15,6 +17,33 @@ class NavigationTests(unittest.TestCase):
     def tearDown(self):
         self.root.destroy()
 
+    def test_playhead_and_midi_note_update_during_recording(self):
+        port = Mock()
+        port.iter_pending.return_value = [Message("note_on", note=60, velocity=80)]
+        with patch("mido.get_input_names", return_value=["Keyboard"]), patch("mido.open_input", return_value=port):
+            self.app.toggle_piano()
+        panel = self.app.piano_panel
+        self.assertEqual(panel.midi_device.get(), "Keyboard")
+        self.assertEqual(self.app.piano_flyout.winfo_manager(), "place")
+        panel.after_cancel(panel.midi_poll_job)
+        with patch.object(PianoSound, "press"):
+            panel.poll_midi()
+        self.assertTrue(panel.recording)
+        self.assertEqual(self.app.live_notes, [(60, 0)])
+        initial_x = self.app.canvas.coords("score_pointer")[0]
+        self.root.after_cancel(self.app.live_timer)
+        with patch("test.monotonic", return_value=panel.origin + 0.5):
+            self.app.advance_live_piano()
+        self.assertGreater(self.app.canvas.coords("score_pointer")[0], initial_x)
+        self.assertEqual(len(self.app.canvas.find_withtag("live_note")), 1)
+        self.app.close_piano()
+        self.assertFalse(self.app.piano_flyout.winfo_manager())
+        self.assertTrue(panel.recording)
+        with patch.object(self.app, "load_score") as load:
+            panel.finish_recording()
+            load.assert_called_once()
+        self.assertIsNone(self.app.live_timer)
+
     def test_score_zoom_expands_the_scrollable_page(self):
         before = self.app.canvas.coords("blank_score_title")
         self.app.set_zoom(150)
@@ -27,6 +56,10 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(self.app.canvas.xview(), (0., 1.))
 
     def test_settings_is_inline_and_returns_to_score(self):
+        if self.app.resize_pending is not None:
+            self.root.after_cancel(self.app.resize_pending)
+        self.app.center_score()
+        self.root.update_idletasks()
         self.app.canvas.yview_moveto(.2)
         position = self.app.canvas.yview()[0]
         self.app.settings_button.invoke()

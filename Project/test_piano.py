@@ -13,7 +13,7 @@ from sheet_music import load_sheet
 
 class PianoRecordingTests(unittest.TestCase):
     def test_midi_routes_all_pitches_and_zero_velocity_releases(self):
-        panel = SimpleNamespace(press=Mock(), release=Mock())
+        panel = SimpleNamespace(press=Mock(), release=Mock(), auto_record=False)
         PianoPanel.handle_midi_message(panel, mido.Message("note_on", channel=2, note=37, velocity=90))
         PianoPanel.handle_midi_message(panel, mido.Message("note_on", channel=2, note=37, velocity=0))
         PianoPanel.handle_midi_message(panel, mido.Message("note_off", channel=5, note=96))
