@@ -1,11 +1,12 @@
 """Run with .venv312/Scripts/python.exe -m unittest test_matching -v."""
 from pathlib import Path
+from queue import Queue
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, Mock, patch
 
-from matching_engine import Job, list_devices, load_notes, validate_match
+from matching_engine import AudioPitchProcessor, Job, check_audio_notes, list_devices, load_notes, validate_match
 
 FOLDER = Path(__file__).resolve().parent
 
@@ -22,6 +23,32 @@ def wait_for(job, timeout=90):
 
 
 class MatchingTests(unittest.TestCase):
+    def test_live_audio_checks_pitches_and_advances_after_correct_notes(self):
+        import numpy as np
+        from matchmaker.io.stream import STREAM_END
+
+        path = FOLDER / "score.musicxml"
+        score = load_notes(path)
+        processor = AudioPitchProcessor(44100)
+        samples = np.arange(processor.n_fft) / processor.sample_rate
+        stream = MagicMock()
+        stream.queue = Queue()
+        for pitch in [score[0][2] + 1, *(note[2] for note in score)]:
+            phase = 2 * np.pi * 440 * 2 ** ((pitch - 69) / 12) * samples
+            sound = .2 * np.sin(phase) + .1 * np.sin(phase * 2)
+            for frame in (sound, sound, sound, np.zeros_like(sound), np.zeros_like(sound)):
+                stream.queue.put(processor((frame, 0)))
+        stream.queue.put(STREAM_END)
+        connection = Mock()
+        with patch("matchmaker.io.audio.AudioStream", return_value=stream):
+            check_audio_notes(connection, path)
+        events = [call.args[0] for call in connection.send.call_args_list]
+        self.assertEqual([value for kind, value in events if kind == "wrong_note"],
+                         [True, *([False] * len(score))])
+        self.assertEqual([value for kind, value in events if kind == "beat"],
+                         sorted({onset for onset, _, _ in score}))
+        self.assertEqual(events[-1], ("complete", score[-1][0]))
+
     def test_real_audio_file_or_dependency_message(self):
         import numpy as np
         import wave

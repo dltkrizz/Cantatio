@@ -49,6 +49,69 @@ def load_notes(path):
 def check_midi_notes(connection, score_file, performance_file=None, device_name_or_index=None):
     from matchmaker.features.midi import PitchProcessor
     from matchmaker.io.midi import MidiStream
+    stream = MidiStream(processor=PitchProcessor(return_pitch_list=True, piano_range=False),
+                        file_path=performance_file, port=device_name_or_index)
+    check_score_notes(connection, score_file, stream, "MIDI", performance_file)
+
+
+class AudioPitchProcessor:
+    """Detect stable single-note attacks from a rolling microphone window."""
+
+    n_fft = 4096
+
+    def __init__(self, sample_rate):
+        self.sample_rate = sample_rate
+        self.previous = self.held = None
+
+    def __call__(self, frame):
+        samples, timestamp = frame
+        pitch = self.detect_pitch(samples)
+        if pitch != self.previous:
+            self.previous = pitch
+            return None
+        if pitch == self.held:
+            return None
+        self.held = pitch
+        return None if pitch is None else ([pitch], timestamp)
+
+    def detect_pitch(self, samples):
+        import numpy as np
+
+        signal = samples - np.mean(samples)
+        if np.mean(signal * signal) < .002 ** 2:
+            return None
+        spectrum = np.fft.rfft(signal, n=2 * len(signal))
+        correlation = np.fft.irfft(abs(spectrum) ** 2)[:len(signal)]
+        lo = max(2, int(self.sample_rate / 4350))
+        hi = min(len(signal) - 2, round(self.sample_rate / 26))
+        energy = np.r_[0, np.cumsum(signal * signal, dtype=float)]
+        lags = np.arange(lo - 1, hi + 2)
+        normalizer = np.sqrt(energy[-1 - lags] * (energy[-1] - energy[lags]))
+        strength = correlation[lags] / np.maximum(normalizer, 1e-12)
+        peaks = np.flatnonzero((strength[1:-1] > strength[:-2]) &
+                               (strength[1:-1] >= strength[2:])) + 1
+        if len(peaks) == 0:
+            return None
+        reliable = peaks[strength[peaks] >= max(.8, .92 * strength[peaks].max())]
+        if len(reliable) == 0:
+            return None
+        peak = reliable[0]
+        left, center, right = strength[peak - 1:peak + 2]
+        period = lags[peak] + .5 * (left - right) / (left - 2 * center + right)
+        pitch = round(69 + 12 * math.log2(self.sample_rate / (440 * period)))
+        return pitch if 21 <= pitch <= 108 else None
+
+
+def check_audio_notes(connection, score_file, device_name_or_index=None):
+    from matchmaker.io.audio import AudioStream
+
+    sample_rate = 44100
+    stream = AudioStream(processor=AudioPitchProcessor(sample_rate), sample_rate=sample_rate,
+                         hop_length=1024, device_name_or_index=device_name_or_index)
+    check_score_notes(connection, score_file, stream, "audio")
+
+
+def check_score_notes(connection, score_file, stream, input_label, performance_file=None):
     from matchmaker.io.stream import STREAM_END
 
     part = load_score_part(score_file)
@@ -60,18 +123,25 @@ def check_midi_notes(connection, score_file, performance_file=None, device_name_
     onsets = sorted(chords)
     beat_to_time, quarter_map = part.inv_beat_map, part.quarter_map
     origin = quarter_map(part.first_point.t)
-    stream = MidiStream(processor=PitchProcessor(return_pitch_list=True, piano_range=False),
-                        file_path=performance_file, port=device_name_or_index)
-    connection.send(("status", "Matching file..." if performance_file else "Listening for MIDI input..."))
+    prompt = ("Play one note at a time for audio tracking." if input_label == "audio"
+              else "Listening for MIDI input.")
+    connection.send(("status", "Matching file..." if performance_file else prompt))
+
+    def point_at(beat):
+        connection.send(("quarter", float(quarter_map(beat_to_time(beat)) - origin)))
+        connection.send(("beat", beat))
+
     index, heard = 0, set()
     playback_start = last_beat = None
     with stream:
+        if not performance_file:
+            point_at(onsets[0])
         while index < len(onsets):
             try:
                 event = stream.queue.get(timeout=1)
             except Empty:
                 if not stream.is_alive():
-                    raise ValueError("The MIDI input stopped unexpectedly.")
+                    raise ValueError(f"The {input_label} input stopped unexpectedly.")
                 continue
             if event is STREAM_END:
                 break
@@ -85,16 +155,22 @@ def check_midi_notes(connection, score_file, performance_file=None, device_name_
                 time.sleep(max(0, playback_start + performance_time - now))
             last_beat = onsets[index]
             played = {int(pitch) for pitch in pitches}
+            if not played:
+                continue
             expected = chords[last_beat]
             wrong = bool(played - expected)
             connection.send(("wrong_note", wrong))
-            connection.send(("quarter", float(quarter_map(beat_to_time(last_beat)) - origin)))
-            connection.send(("beat", last_beat))
+            if performance_file:
+                point_at(last_beat)
+            else:
+                connection.send(("status", "Wrong note. Try the highlighted notes." if wrong else prompt))
             if not wrong:
                 heard.update(played)
                 if heard == expected:
                     index += 1
                     heard.clear()
+                    if not performance_file and index < len(onsets):
+                        point_at(onsets[index])
     connection.send(("complete", last_beat if index == len(onsets) else None))
 
 
@@ -139,7 +215,6 @@ def run_job(connection, kind, options, cancelled=None):
         elif kind == "devices":
             connection.send(("devices", list_devices(options["input_type"])))
         else:
-            from matchmaker import Matchmaker
             validate_match(options["score_file"], options["input_type"], options.get("performance_file"))
             connection.send(("status", "Preparing reference and input stream..."))
             score_pointer = options.pop("score_pointer", False)
@@ -147,6 +222,10 @@ def run_job(connection, kind, options, cancelled=None):
                 midi_options = {key: value for key, value in options.items() if key != "input_type"}
                 check_midi_notes(connection, **midi_options)
                 return
+            if score_pointer and options["input_type"] == "audio" and not options.get("performance_file"):
+                check_audio_notes(connection, options["score_file"], options.get("device_name_or_index"))
+                return
+            from matchmaker import Matchmaker
             tracker = Matchmaker(**options, unfold_score=False)
             pace_file = score_pointer and bool(options.get("performance_file"))
             if score_pointer:

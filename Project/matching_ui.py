@@ -25,6 +25,7 @@ class MatchWorkspace(tk.Frame):
         self.quarter = None
         self.quarter_time = None
         self.wrong_note = False
+        self.live_note_check = False
         self.score_canvas = score_canvas
         self.input_type = tk.StringVar(value="MIDI")
         self.device = tk.StringVar(value="Default")
@@ -208,6 +209,7 @@ class MatchWorkspace(tk.Frame):
             options["performance_file"] = str(performance)
         else:
             options["device_name_or_index"] = self.devices.get(self.device.get())
+        self.live_note_check = self.score_canvas is not None and not performance
         self._reset_position()
         self.status.set("Starting matching worker...")
         if self._job("match", **options):
@@ -228,7 +230,8 @@ class MatchWorkspace(tk.Frame):
 
     def redraw_pointer(self, follow=False):
         quarter = self.quarter
-        if quarter is not None and self.quarter_time is not None and not self.wrong_note and "match" in self.jobs:
+        if (not self.live_note_check and quarter is not None and self.quarter_time is not None
+                and not self.wrong_note and "match" in self.jobs):
             quarter = advance_score_pointer(self.score_canvas, quarter, time.monotonic() - self.quarter_time)
         draw_score_pointer(self.score_canvas, quarter, follow=follow and self.auto_follow.get(),
                            wrong=self.wrong_note)
@@ -338,6 +341,8 @@ class MatchWorkspace(tk.Frame):
                 elif kind == "wrong_note":
                     self.wrong_note = value
                     self.quarter_time = time.monotonic()
+                    if self.live_note_check:
+                        self.redraw_pointer(follow=True)
                 elif kind == "quarter":
                     if value != self.quarter:
                         self.quarter = value
@@ -366,7 +371,7 @@ class MatchWorkspace(tk.Frame):
                 self._controls()
         if self.started is not None:
             self._update_position()
-            if self.score_canvas is not None and self.quarter_time is not None:
+            if self.score_canvas is not None and self.quarter_time is not None and not self.live_note_check:
                 self.redraw_pointer(follow=True)
         self.after_id = self.after(50, self._poll)
 
