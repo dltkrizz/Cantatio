@@ -66,6 +66,17 @@ class Appearance:
                             padding=(15, 9), font=self.ui_font(10))
             style.map(key, background=[("disabled", p["button"]), ("active", p["hover"])],
                       foreground=[("disabled", p["muted"])])
+        mode_styles = {
+            "PracticeMode.TButton": ("#dce7ff", "#253d83"),
+            "FallingMode.TButton": ("#d9f4e6", "#1b6044"),
+            "ComposeMode.TButton": ("#ffead0", "#80501c"),
+        }
+        for key, (light_bg, light_fg) in mode_styles.items():
+            bg, fg = (light_bg, light_fg) if self.name == "Light" else (p["button"], p["text"])
+            style.configure(key, background=bg, foreground=fg, borderwidth=0,
+                            padding=(16, 12), anchor="w", font=self.ui_font(10, "bold"))
+            style.map(key, background=[("active", p["hover"]), ("disabled", bg)],
+                      foreground=[("disabled", fg)])
         style.configure("Primary.TButton", background=p["accent"], foreground=p["accent_text"],
                         borderwidth=0, padding=(19, 9), font=self.ui_font(10, "bold"))
         style.map("Primary.TButton", background=[("disabled", p["button"]), ("active", p["accent"])],
@@ -161,7 +172,8 @@ class Appearance:
                 if self.root.tk.splitlist(str(widget.cget("font"))) != tuple(map(str, font)):
                     widget.configure(font=font)
         current_style = str(widget.cget("style")) if isinstance(widget, ttk.Button) else None
-        if current_style is not None and current_style != "TempoStep.TButton":
+        if current_style is not None and current_style != "TempoStep.TButton" and current_style not in {
+                "PracticeMode.TButton", "FallingMode.TButton", "ComposeMode.TButton"}:
             from rounded_buttons import configure_rounded_buttons
             if not hasattr(widget, "_cantatio_base_button_style"):
                 widget._cantatio_base_button_style = current_style or "TButton"
