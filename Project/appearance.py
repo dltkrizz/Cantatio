@@ -45,7 +45,7 @@ class Appearance:
                                       value=size if isinstance(size, str) and size in TEXT_SIZES else "Medium")
 
     def ui_font(self, size, *modifiers):
-        return (UI_FONT, size + TEXT_SIZES[self.text_size.get()], *modifiers)
+        return (UI_FONT, size + 1 + TEXT_SIZES[self.text_size.get()], *modifiers)
 
     def apply(self, name=None, persist=False):
         ensure_ui_fonts(self.root)
@@ -63,15 +63,15 @@ class Appearance:
         style.configure("TLabel", background=p["surface"], foreground=p["muted"])
         for key in ("TButton", "Action.TButton"):
             style.configure(key, background=p["button"], foreground=p["text"], borderwidth=0,
-                            padding=(14, 8), font=self.ui_font(10))
+                            padding=(15, 9), font=self.ui_font(10))
             style.map(key, background=[("disabled", p["button"]), ("active", p["hover"])],
                       foreground=[("disabled", p["muted"])])
         style.configure("Primary.TButton", background=p["accent"], foreground=p["accent_text"],
-                        borderwidth=0, padding=(18, 8), font=self.ui_font(10, "bold"))
+                        borderwidth=0, padding=(19, 9), font=self.ui_font(10, "bold"))
         style.map("Primary.TButton", background=[("disabled", p["button"]), ("active", p["accent"])],
                   foreground=[("disabled", p["muted"])])
         for key in ("Compact.TButton", "Compact.Primary.TButton"):
-            style.configure(key, padding=(8, 7), font=self.ui_font(9))
+            style.configure(key, padding=(9, 8), font=self.ui_font(9))
         style.configure("ScoreZoom.TLabel", font=self.ui_font(9))
         style.configure("ScoreStatus.TLabel", foreground=p["badge_text"], font=self.ui_font(8, "bold"),
                         padding=(7, 3))
@@ -79,7 +79,7 @@ class Appearance:
             selected = key == "Selected.Nav.TButton"
             style.configure(key, background=background, foreground=p["badge_text"] if selected else p["text"],
                             anchor="w", borderwidth=0,
-                            padding=(2 if self.text_size.get() == "Big" else 5, 8),
+                            padding=(2 if self.text_size.get() == "Big" else 5, 9),
                             font=self.ui_font(8 if self.text_size.get() == "Big" else 9))
             style.map(key, background=[("active", p["hover"])])
         style.configure("Session.Nav.TButton", background=p["surface"])

@@ -304,6 +304,7 @@ def draw_sheet(canvas, sheet, ink="#17243a", *, zoom=1, prepared=None):
     canvas.score_pitch_images = pitch_images
     canvas.score_mark_items = {}
     canvas.score_onset_pages = onset_pages
+    canvas.score_system_starts = sorted(s["start"] for s in sheet.get("practice", {}).get("systems", ()))
     canvas.score_tempos = sheet.get("tempos", [(0, 120)])
     canvas.score_staff_bounds = [region["bounds"] for region in regions]
 
@@ -434,6 +435,7 @@ def draw_score_pointer(canvas, quarter, follow=False, wrong=False, midi=False, c
     onsets = getattr(canvas, "score_onsets", ())
     if not onsets:
         return
+    tracking = quarter is not None
     if quarter is None:
         quarter = onsets[0]
     # Partitura and Verovio round some tuplets at different precisions.
@@ -477,14 +479,16 @@ def draw_score_pointer(canvas, quarter, follow=False, wrong=False, midi=False, c
         view_top = canvas.canvasy(0)
         height = canvas.winfo_height()
         pages = getattr(canvas, "score_onset_pages", {})
-        if midi and quarter is not None:
+        if tracking:
+            systems = getattr(canvas, "score_system_starts", ())
+            current_line = bisect_right(systems, onset + .001)
             for upcoming in onsets[index + 1:index + 3]:
-                if pages.get(upcoming) != pages.get(onset):
+                if bisect_right(systems, upcoming + .001) != current_line or pages.get(upcoming) != pages.get(onset):
                     next_x, next_top, next_bottom = _pointer_span(canvas, upcoming)
                     # Reveal the next system while keeping this one readable.
                     # At high zoom, turn fully once the last chord is complete.
-                    target = min(top - 24, max(view_top, next_bottom + 24 - height))
-                    if chord_done and upcoming == onsets[index + 1]:
+                    target = max(view_top, min(top - 24, next_bottom + 24 - height))
+                    if (chord_done or not midi) and upcoming == onsets[index + 1]:
                         if next_bottom + 24 > target + height:
                             target = next_top - 24
                         left = canvas.canvasx(0)

@@ -1,6 +1,7 @@
 """Fixed-tempo piano practice. Score time is measured in quarter notes."""
 from bisect import bisect_left, bisect_right
 from collections import Counter
+from functools import cached_property
 import math
 from time import monotonic
 
@@ -69,34 +70,98 @@ class Performance:
         return feedback + [(pitch, grade)]
 
 
+class ScoreGuide:
+    """Render a soft reed tone for each score note, including overlapping voices."""
+
+    def __init__(self, notes, rate):
+        self.rate = rate
+        self.notes = [(round(start * rate), round(end * rate), pitch)
+                      for start, end, pitch in notes]
+        self.starts = [start for start, _, _ in self.notes]
+        self.ends = []
+        last_end = 0
+        for _, end, _ in self.notes:
+            last_end = max(last_end, end)
+            self.ends.append(last_end)
+        self.gain = 0.
+
+    def mix_into(self, output, frame, target_gain):
+        import numpy as np
+        size = len(output)
+        signal = np.zeros(size, dtype=np.float32)
+        # Prefix maxima also find sustained notes when enabled mid-phrase.
+        first = bisect_right(self.ends, frame)
+        stop = bisect_left(self.starts, frame + size)
+        for start, end, pitch in self.notes[first:stop]:
+            left, right = max(frame, start), min(frame + size, end)
+            if left >= right:
+                continue
+            age = np.arange(left - start, right - start) / self.rate
+            remaining = (end - start) / self.rate - age
+            envelope = np.minimum(1, np.minimum(age / .012, remaining / .022))
+            frequency = 440 * 2 ** ((pitch - 69) / 12)
+            phase = 2 * np.pi * frequency * age
+            tone = np.sin(phase)
+            if 3 * frequency < self.rate / 2:
+                tone += .32 * np.sin(3 * phase)
+            signal[left-frame:right-frame] += .10 * envelope * tone
+        # Fade the switch over 8 ms, including when toggled during a chord.
+        if self.gain != target_gain:
+            steps = np.arange(1, size + 1) / (.008 * self.rate)
+            change = target_gain - self.gain
+            gains = self.gain + np.clip(change, -steps, steps)
+            signal *= gains
+            self.gain = target_gain if steps[-1] >= abs(change) else gains[-1]
+        else:
+            signal *= target_gain
+        output += signal
+
+
 class PracticeSound(PianoSound):
-    """Mix the metronome at its scheduled sample positions, independently of Tk redraws."""
+    """Mix score audio and metronome on the output stream's sample clock."""
 
     def __init__(self, volume):
         super().__init__()
-        import numpy as np
-        t = np.arange(round(.035 * self.rate)) / self.rate
-        self.click = (.42 * np.sin(2 * np.pi * 1550 * t) * np.exp(-110 * t)).astype(np.float32)
         self.volume = volume
         self.clock = None
+        self.active_clock = None
+        self.guide = None
+        self.guide_enabled = False
+        self.guide_volume = 1.
+        self.next_frame = None
+
+    @cached_property
+    def click(self):
+        import numpy as np
+        t = np.arange(round(.035 * self.rate)) / self.rate
+        return (.42 * np.sin(2 * np.pi * 1550 * t) * np.exp(-110 * t)).astype(np.float32)
 
     def mix(self, data, frames, time_info, status):
         import numpy as np
         audio, flag = super().mix(data, frames, time_info, status)
-        if self.clock is None or not self.volume:
+        clock = self.clock
+        if clock is None:
             return audio, flag
-        origin, period, end = self.clock
-        latency = max(0, time_info["output_buffer_dac_time"] - time_info["current_time"])
-        start = monotonic() + latency - origin
+        origin, period, end = clock
+        if self.active_clock is not clock or status:
+            self.active_clock = clock
+            latency = max(0, time_info["output_buffer_dac_time"] - time_info["current_time"])
+            self.next_frame = round((monotonic() + latency - origin) * self.rate)
+        frame = self.next_frame
+        self.next_frame += frames
+        guide_gain = self.guide_volume if self.guide_enabled else 0.
+        guide_active = self.guide is not None and (guide_gain or self.guide.gain)
+        if not guide_active and not self.volume:
+            return audio, flag
+        mixed = np.frombuffer(audio, dtype=np.float32).copy()
+        if guide_active:
+            self.guide.mix_into(mixed, frame, guide_gain)
+        start = frame / self.rate
         beat = max(-4, math.floor((start - len(self.click) / self.rate) / period) + 1)
         offset = round((beat * period - start) * self.rate)
-        if offset >= frames or beat * period >= end:
-            return audio, flag
         skip = max(0, -offset)
         first = max(0, offset)
         length = min(frames - first, len(self.click) - skip)
-        if length > 0:
-            mixed = np.frombuffer(audio, dtype=np.float32).copy()
+        if self.volume and length > 0 and beat * period < end:
             mixed[first:first + length] += self.click[skip:skip + length] * self.volume
-            audio = np.clip(mixed, -1, 1).tobytes()
-        return audio, flag
+        return np.clip(mixed, -1, 1).tobytes(), flag

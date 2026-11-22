@@ -12,7 +12,7 @@ from PIL import Image, ImageTk
 from midi_follow import pitch_name
 from keyboard_midi import COMPUTER_KEYBOARD, KEY_HINT, ComputerKeyboard
 from piano import KeyboardPreview
-from rhythm_game import Performance, PracticeSound
+from rhythm_game import Performance, PracticeSound, ScoreGuide
 from ui_fonts import UI_FONT
 
 INK = "#121a2b"
@@ -166,6 +166,8 @@ class FallingNotes(tk.Toplevel):
         self.beat_unit = tk.StringVar(self, "四分音符一拍")
         self.device = tk.StringVar(self)
         self.volume = tk.DoubleVar(self, .45)
+        self.background = tk.BooleanVar(self, False)
+        self.background_volume = tk.DoubleVar(self, 1.)
         self.status = tk.StringVar(self, "Choose a BPM and MIDI input to begin.")
         self.preview = KeyboardPreview(self, self.play_sound, self.status.set)
         toolbar = ttk.Frame(self, padding=(14, 8))
@@ -196,6 +198,13 @@ class FallingNotes(tk.Toplevel):
                   command=self.set_volume).pack(side="left", padx=8)
         ttk.Checkbutton(mixer, text="Play piano sound", variable=play_sound,
                         command=self.toggle_piano).pack(side="left", padx=8)
+        guide_controls = ttk.Frame(self, padding=(14, 2))
+        guide_controls.pack(fill="x")
+        ttk.Checkbutton(guide_controls, text="開啟背景音", variable=self.background,
+                        command=self.toggle_background).pack(side="left", padx=8)
+        ttk.Label(guide_controls, text="背景音量").pack(side="left")
+        ttk.Scale(guide_controls, from_=0, to=1, variable=self.background_volume, length=145,
+                  command=self.set_background_volume).pack(side="left", padx=8)
         self.score = ScoreStrip(self, sheet)
         self.score.pack(fill="x")
         ttk.Label(self, textvariable=self.status, padding=(14, 4)).pack(fill="x")
@@ -250,6 +259,14 @@ class FallingNotes(tk.Toplevel):
             with self.sound.lock:
                 self.sound.voices.clear()
 
+    def toggle_background(self):
+        if self.sound is not None:
+            self.sound.guide_enabled = self.background.get()
+
+    def set_background_volume(self, value):
+        if self.sound is not None:
+            self.sound.guide_volume = float(value)
+
     def start(self):
         if self.game is not None:
             return
@@ -285,6 +302,9 @@ class FallingNotes(tk.Toplevel):
         practice = self.sheet["practice"]
         self.game = Performance(practice["notes"], practice["end"], bpm,
                                 QUARTERS_PER_BEAT[self.beat_unit.get()])
+        self.sound.guide = ScoreGuide(self.game.notes, self.sound.rate)
+        self.set_background_volume(self.background_volume.get())
+        self.toggle_background()
         self.origin = monotonic() + 4*self.game.period + .10
         self.sound.clock = self.origin, self.game.period, self.game.end
         self.held = set()

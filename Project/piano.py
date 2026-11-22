@@ -237,7 +237,10 @@ class PianoPanel(ttk.Frame):
         super().__init__(parent, padding=(10, 6))
         self.on_recorded, self.on_save = on_recorded, on_save
         self.on_start, self.on_note = on_start, on_note
-        self.sound = PianoSound()
+        from rhythm_game import PracticeSound
+        self.metronome = tk.BooleanVar(self, False)
+        self.metronome_volume = tk.DoubleVar(self, .45)
+        self.sound = PracticeSound(self.metronome_volume.get())
         self.play_sound = play_sound if play_sound is not None else tk.BooleanVar(self, value=True)
         self.recording = False
         self.auto_record = False
@@ -298,6 +301,14 @@ class PianoPanel(ttk.Frame):
         self.midi_menu.bind("<<ComboboxSelected>>", self.connect_midi)
         ttk.Checkbutton(self, text="Play piano sound", variable=self.play_sound,
                         command=self.update_sound).pack(anchor="w")
+        mixer = ttk.Frame(self)
+        mixer.pack(fill="x")
+        ttk.Checkbutton(mixer, text="開啟節拍器", variable=self.metronome,
+                        command=self.update_metronome).pack(side="left")
+        ttk.Label(mixer, text="節拍器音量").pack(side="left", padx=(8, 4))
+        ttk.Scale(mixer, from_=0, to=1, variable=self.metronome_volume, length=105,
+                  command=self.set_metronome_volume).pack(side="left")
+        self.bpm.trace_add("write", self.update_metronome)
         pack_status_label(self, self.midi_status, 320)
         pack_status_label(self, self.message, 395)
         self.key_window = self.winfo_toplevel()
@@ -309,6 +320,8 @@ class PianoPanel(ttk.Frame):
         self.bind("<Destroy>", self.destroy_panel, add=True)
 
     def hide_keyboard(self, event):
+        if event.widget is self and not self.recording:
+            self.stop_metronome()
         if event.widget is self and self.midi_device.get() == COMPUTER_KEYBOARD:
             self.close_midi()
 
@@ -474,7 +487,37 @@ class PianoPanel(ttk.Frame):
 
     def update_sound(self):
         if not self.play_sound.get():
-            self.sound.close()
+            with self.sound.lock:
+                self.sound.voices.clear()
+            if self.sound.clock is None:
+                self.sound.close()
+
+    def set_metronome_volume(self, value):
+        self.sound.volume = float(value)
+
+    def update_metronome(self, *_):
+        if not self.metronome.get():
+            self.sound.clock = None
+            return
+        try:
+            bpm = self.take_bpm if self.recording else int(self.bpm.get())
+            if not 30 <= bpm <= 240:
+                raise ValueError
+        except ValueError:
+            self.sound.clock = None
+            return
+        try:
+            self.sound.open_output()
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            self.stop_metronome()
+            self.message.set(f"Metronome unavailable: {error}")
+            return
+        origin = self.origin if self.recording else time.monotonic() + .05
+        self.sound.clock = (origin, 60 / bpm, float("inf"))
+
+    def stop_metronome(self):
+        self.sound.clock = None
+        self.metronome.set(False)
 
     def release(self, source):
         pitch = self.held.pop(source, None)
@@ -524,10 +567,12 @@ class PianoPanel(ttk.Frame):
         self.record_button.configure(text="Stop recording")
         self.message.set("Recording. Play along with the moving bar.")
         self.origin = now
+        self.update_metronome()
         self.on_start()
         return True
 
     def finish_recording(self):
+        self.stop_metronome()
         self.release_all()
         self.recording = False
         for control in self.tempo_controls:
