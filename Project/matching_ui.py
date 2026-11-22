@@ -6,13 +6,16 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from matching_engine import Job, MidiDeviceScan, validate_match
+from keyboard_midi import COMPUTER_KEYBOARD, KEY_HINT, ComputerKeyboard
+from piano import KeyboardPreview
 from canvas_scroll import bind_mousewheel
-from sheet_music import advance_score_pointer, draw_score_pointer
+from sheet_music import advance_score_pointer, draw_midi_marks, draw_score_pointer
+from midi_follow import pitch_name
 from ui_components import LoadingOverlay, configure_theme, pack_status_label
 
 
 class MatchWorkspace(tk.Frame):
-    def __init__(self, master, score_file=None, *, score_canvas=None):
+    def __init__(self, master, score_file=None, *, score_canvas=None, play_sound=None):
         inset = 8 if score_canvas is not None else 18
         super().__init__(master, bg="#edf1f7", padx=inset, pady=inset)
         self.appearance = configure_theme(master)
@@ -26,12 +29,21 @@ class MatchWorkspace(tk.Frame):
         self.quarter_time = None
         self.wrong_note = False
         self.live_note_check = False
+        self.midi_tracking = False
+        self.chord_done = False
+        self.note_marks = set()
         self.score_canvas = score_canvas
         self.input_type = tk.StringVar(value="MIDI")
+        self.play_sound = play_sound if play_sound is not None else tk.BooleanVar(self, value=True)
+        self.live_midi = False
+        self.keyboard = None
         self.device = tk.StringVar(value="Default")
         self.score_name = tk.StringVar(value="Open a score to begin")
         self.status = tk.StringVar(value="" if score_canvas is not None else "Ready")
         self.device_status = tk.StringVar(value="Scanning devices...")
+        self.preview = KeyboardPreview(self, self.play_sound, self.device_status.set)
+        self.bind("<Map>", self.sync_preview, add=True)
+        self.bind("<Unmap>", lambda _: self.preview.close(), add=True)
         self.position = tk.StringVar(value="Beat — | Elapsed 00:00")
         self.auto_follow = tk.BooleanVar(value=True)
         self._build()
@@ -73,10 +85,14 @@ class MatchWorkspace(tk.Frame):
         self.device_menu = ttk.Combobox(controls, textvariable=self.device, values=("Default",),
                                        state="readonly", width=14 if embedded else 27, style="Device.TCombobox")
         self.device_menu.grid(row=2, column=1, sticky="ew")
+        self.device_menu.bind("<<ComboboxSelected>>", self.show_device_status)
         button_style = "Compact.TButton" if embedded else "TButton"
         primary_style = "Compact.Primary.TButton" if embedded else "Primary.TButton"
         self.refresh_button = ttk.Button(controls, text="Refresh", command=self.refresh_devices, style=button_style)
         self.refresh_button.grid(row=2, column=2, padx=6)
+        self.sound_button = ttk.Checkbutton(controls, text="Play piano sound", variable=self.play_sound,
+                                            command=self.update_sound)
+        self.sound_button.grid(row=5, column=0, columnspan=3, sticky="w")
         actions = ttk.Frame(controls)
         actions.grid(row=4, column=0, columnspan=3, sticky="ew" if embedded else "w",
                      pady=(4 if embedded else 12, 0))
@@ -128,16 +144,41 @@ class MatchWorkspace(tk.Frame):
             return False
 
     def _close_job(self, name):
+        if name == "match" and self.keyboard is not None:
+            self.keyboard.close()
+            self.keyboard = None
         job = self.jobs.pop(name, None)
         if job:
             job.close()
 
     def refresh_devices(self):
+        self.sound_button.configure(state="normal" if self.input_type.get() == "MIDI" else "disabled")
         self.devices = {"Default": None}
-        self.device.set("Default")
-        self.device_menu.configure(values=("Default",))
+        if self.input_type.get() == "MIDI":
+            self.devices[COMPUTER_KEYBOARD] = COMPUTER_KEYBOARD
+        if self.device.get() != COMPUTER_KEYBOARD or COMPUTER_KEYBOARD not in self.devices:
+            self.device.set("Default")
+        self.device_menu.configure(values=tuple(self.devices))
+        self.sync_preview()
         self.device_status.set("Scanning input devices...")
         self._job("devices", input_type=self.input_type.get().lower())
+
+    def show_device_status(self, event=None):
+        self.sync_preview(event)
+        if self.device.get() == COMPUTER_KEYBOARD:
+            self.device_status.set(f"{KEY_HINT} | Start live to follow the score.")
+            return
+        count = len(self.devices) - 1 - int(COMPUTER_KEYBOARD in self.devices)
+        if count:
+            self.device_status.set(f"{count} input device(s) found")
+        elif self.input_type.get() == "MIDI":
+            self.device_status.set("No hardware input detected. Choose 電腦鍵盤 or match a file.")
+        else:
+            self.device_status.set("No input devices detected. You can still match a performance file.")
+
+    def sync_preview(self, event=None):
+        self.preview.enable(self.device.get() == COMPUTER_KEYBOARD and "match" not in self.jobs,
+                            focus=event is not None and event.widget is self.device_menu)
 
     def open_score(self):
         path = filedialog.askopenfilename(parent=self, title="Choose a score", filetypes=[
@@ -173,6 +214,9 @@ class MatchWorkspace(tk.Frame):
 
     def _controls(self):
         running = "match" in self.jobs
+        self.sync_preview()
+        available = self.input_type.get() == "MIDI" and (not running or self.live_midi)
+        self.sound_button.configure(state="normal" if available else "disabled")
         self.refresh_button.configure(state="disabled" if running else "normal")
         if self.score_canvas is None:
             self.open_button.configure(state="disabled" if running else "normal")
@@ -185,6 +229,12 @@ class MatchWorkspace(tk.Frame):
 
     def start_live(self):
         self.start_match()
+
+    def update_sound(self):
+        if not self.play_sound.get():
+            self.preview.sound.close()
+        if self.live_midi and "match" in self.jobs:
+            self.jobs["match"].set_sound(self.play_sound.get())
 
     def match_file(self):
         input_type = self.input_type.get().lower()
@@ -209,23 +259,41 @@ class MatchWorkspace(tk.Frame):
             options["performance_file"] = str(performance)
         else:
             options["device_name_or_index"] = self.devices.get(self.device.get())
-        self.live_note_check = self.score_canvas is not None and not performance
+        self.midi_tracking = input_type == "midi"
+        self.live_midi = self.midi_tracking and not performance
+        if self.live_midi:
+            options["play_sound"] = self.play_sound.get()
+            if self.device.get() == COMPUTER_KEYBOARD:
+                options.pop("device_name_or_index")
+                options["computer_keyboard"] = True
+        self.live_note_check = self.score_canvas is not None and (self.midi_tracking or not performance)
         self._reset_position()
         self.status.set("Starting matching worker...")
+        self.preview.close()
         if self._job("match", **options):
             self.started = time.monotonic()
+            if options.get("computer_keyboard"):
+                self.keyboard = ComputerKeyboard(self, self.send_keyboard_note)
         self._controls()
+
+    def send_keyboard_note(self, message):
+        self.jobs["match"].keyboard_events.put_nowait(message)
+        if message.type == "note_on":
+            self.device_status.set(f"Last key: {pitch_name(message.note)}")
 
     def _reset_position(self):
         self.beat = self.quarter = None
         self.quarter_time = None
         self.wrong_note = False
+        self.chord_done = False
+        self.note_marks.clear()
         self._update_position()
         if self.score_canvas is not None:
             self.redraw_pointer()
         else:
             self.progress["value"] = 0
             self.canvas.delete("cursor")
+            self.canvas.delete("midi_mark")
             self.canvas.itemconfigure("note", fill=self.appearance.palette["note"])
 
     def redraw_pointer(self, follow=False):
@@ -233,8 +301,10 @@ class MatchWorkspace(tk.Frame):
         if (not self.live_note_check and quarter is not None and self.quarter_time is not None
                 and not self.wrong_note and "match" in self.jobs):
             quarter = advance_score_pointer(self.score_canvas, quarter, time.monotonic() - self.quarter_time)
+        draw_midi_marks(self.score_canvas, self.note_marks)
         draw_score_pointer(self.score_canvas, quarter, follow=follow and self.auto_follow.get(),
-                           wrong=self.wrong_note)
+                           wrong=self.wrong_note, midi=self.midi_tracking and quarter is not None,
+                           chord_done=self.chord_done)
 
     def resume_follow(self):
         if self.score_canvas is not None and self.auto_follow.get():
@@ -274,7 +344,7 @@ class MatchWorkspace(tk.Frame):
             x, y = self._x(onset), self._y(pitch)
             item = c.create_rectangle(x, y - 4, x + max(5, duration * 48), y + 4,
                                       fill=palette["note"], outline="", tags="note")
-            self.note_items.append((item, onset, duration))
+            self.note_items.append((item, onset, duration, pitch))
         self.roll_width = width
         c.configure(scrollregion=(0, 0, width, self.roll_height + 30))
         c.xview_moveto(0)
@@ -295,9 +365,18 @@ class MatchWorkspace(tk.Frame):
         self.canvas.delete("cursor")
         x = self._x(beat)
         self.canvas.create_line(x, 28, x, self.roll_height, fill=self.appearance.palette["accent"], width=3, tags="cursor")
-        for item, onset, duration in self.note_items:
+        for item, onset, duration, pitch in self.note_items:
             active = onset <= beat < onset + max(duration, 0.15)
-            self.canvas.itemconfigure(item, fill=self.appearance.palette["accent"] if active else self.appearance.palette["note"])
+            color = self.appearance.palette["accent"] if active else self.appearance.palette["note"]
+            if (onset, pitch, "missing") in self.note_marks:
+                color = "#c22532"
+            self.canvas.itemconfigure(item, fill=color)
+        self.canvas.delete("midi_mark")
+        for onset, pitch, kind in self.note_marks:
+            if kind == "extra":
+                self.canvas.create_text(self._x(onset), max(32, min(self.roll_height, self._y(pitch))),
+                                        text="+" + pitch_name(pitch), anchor="sw", fill="#c22532",
+                                        tags="midi_mark")
         if self.auto_follow.get():
             left, right = self.canvas.canvasx(0), self.canvas.canvasx(self.canvas.winfo_width())
             if x < left + 40 or x > right - 60:
@@ -334,26 +413,35 @@ class MatchWorkspace(tk.Frame):
                 elif kind == "devices":
                     self.devices.update(value)
                     self.device_menu.configure(values=tuple(self.devices))
-                    self.device_status.set(f"{len(value)} input device(s) found" if value else
-                                           "No input devices detected. You can still match a performance file.")
+                    self.show_device_status()
                 elif kind == "beat":
                     self._show_beat(value)
+                elif kind == "note_marks":
+                    added, removed = value
+                    self.note_marks.difference_update(removed)
+                    self.note_marks.update(added)
+                elif kind == "chord_done":
+                    self.chord_done = value
                 elif kind == "wrong_note":
                     self.wrong_note = value
                     self.quarter_time = time.monotonic()
-                    if self.live_note_check:
+                    if self.live_note_check and not self.midi_tracking:
                         self.redraw_pointer(follow=True)
                 elif kind == "quarter":
                     if value != self.quarter:
                         self.quarter = value
                         self.quarter_time = time.monotonic()
-                    self.redraw_pointer(follow=True)
+                    if self.score_canvas is not None:
+                        self.redraw_pointer(follow=True)
                 elif kind == "status":
                     self.status.set(value)
+                elif kind == "sound_error":
+                    self.play_sound.set(False)
+                    self.device_status.set(f"Piano sound unavailable: {value}")
                 elif kind == "complete":
                     if value is not None:
                         self.status.set("Matching complete")
-                    elif self.score_canvas is not None and self.input_type.get() == "MIDI":
+                    elif self.input_type.get() == "MIDI":
                         self.status.set("MIDI ended before all score notes were matched.")
                     else:
                         self.status.set("Finished without position estimates. Check the performance input.")
@@ -382,6 +470,7 @@ class MatchWorkspace(tk.Frame):
 
     def _destroy(self, event):
         if event.widget is self:
+            self.preview.close()
             self.after_cancel(self.after_id)
             for name in list(self.jobs):
                 self._close_job(name)

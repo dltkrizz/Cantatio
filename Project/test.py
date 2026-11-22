@@ -42,6 +42,7 @@ class MusicApp:
         self.document_state = tk.StringVar(value="NO SCORE")
         self.score_file = None
         self.match_window = None
+        self.play_piano_sound = tk.BooleanVar(root, value=True)
         self.match_panel = None
         self.open_score_panel = None
         self.score_drop = FileDrop(root, self.receive_score_drop)
@@ -173,6 +174,9 @@ class MusicApp:
         self.match_button = ttk.Button(sidebar, text="Match music", style="Session.Nav.TButton",
                                        command=self.open_match_workspace)
         self.match_button.pack(fill="x", pady=2)
+        self.falling_button = ttk.Button(sidebar, text="Falling notes", style="Session.Nav.TButton",
+                                         command=self.open_falling_notes, state="disabled")
+        self.falling_button.pack(fill="x", pady=2)
         self.piano_button = ttk.Button(sidebar, text="Piano", style="Session.Nav.TButton",
                                        command=self.toggle_piano)
         self.piano_button.pack(fill="x", pady=2)
@@ -190,6 +194,7 @@ class MusicApp:
             "settings": self.settings_button,
         }
         for button, icon in ((self.match_button, "match"),
+                             (self.falling_button, "falling"),
                              (new_button, "new"), (self.open_button, "open"),
                              (self.piano_button, "piano"), (self.settings_button, "settings")):
             self.add_sidebar_icon(button, icon)
@@ -378,6 +383,7 @@ class MusicApp:
         self.live_note_images.clear()
         self.canvas.score_onsets = []
         self.canvas.score_note_positions = {}
+        self.canvas.score_mark_items = {}
         hover = get_measure_hover(self.canvas)
         hover.set_regions([])
         self.canvas._score_images = []
@@ -556,6 +562,7 @@ class MusicApp:
         self.import_error.hide()
         self.sheet = None
         self.score_file = None
+        self.falling_button.configure(state="disabled")
         self.recognized_score = None
         self.export_recognized_button.pack_forget()
         self.score_name.set("Untitled score")
@@ -629,6 +636,7 @@ class MusicApp:
         self.status.set(f"Preparing {Path(path).name}...")
         self.document_state.set("LOADING")
         self.match_button.configure(state="disabled")
+        self.falling_button.configure(state="disabled")
         self.loading_overlay.show(path, self.cancel_loading)
         try:
             if Path(path).suffix.lower() in SCAN_SUFFIXES:
@@ -660,6 +668,7 @@ class MusicApp:
         self.pending_recognized_score = None
         self.loading_overlay.hide()
         self.match_button.configure(state="normal")
+        self.update_falling_button()
         self.document_state.set("READY" if self.sheet else "NO SCORE")
 
     def cancel_loading(self):
@@ -776,6 +785,8 @@ class MusicApp:
             self.match_window.stop()
             self.close_match_panel()
             self.canvas.delete("score_pointer")
+            self.canvas.delete("midi_mark")
+            self.canvas.score_mark_items = {}
         page = self.settings_page if name == "settings" else self.content
         for other in (self.content, self.settings_page):
             if other is not None and other is not page:
@@ -809,6 +820,20 @@ class MusicApp:
     def show_score(self):
         self.show_page("score")
 
+    def update_falling_button(self):
+        practice = (self.sheet or {}).get("practice", {})
+        ready = practice.get("notes") and practice.get("systems") and self.live_notes is None
+        self.falling_button.configure(state="normal" if ready else "disabled")
+
+    def open_falling_notes(self):
+        from falling_notes import FallingNotes
+        self.show_score()
+        self.close_open_score()
+        if self.piano_panel is not None:
+            self.close_piano()
+            self.piano_panel.close_midi()
+        FallingNotes(self.root, self.sheet, self.play_piano_sound)
+
     def open_settings(self):
         if self.active_page != "settings":
             self.settings_return = self.active_page
@@ -829,7 +854,8 @@ class MusicApp:
         from matching_ui import MatchWorkspace
         if self.match_panel is None:
             self.match_panel = self.create_workspace_flyout("Match music")
-            self.match_window = MatchWorkspace(self.match_panel, self.score_file, score_canvas=self.canvas)
+            self.match_window = MatchWorkspace(self.match_panel, self.score_file, score_canvas=self.canvas,
+                                               play_sound=self.play_piano_sound)
             self.match_window.pack(fill="both", expand=True)
             self.appearance.style_widget(self.match_panel)
         elif self.score_file != self.match_window.score_file:
@@ -931,7 +957,7 @@ class MusicApp:
         if first_open:
             self.piano_flyout = self.create_workspace_flyout("Piano")
             self.piano_panel = PianoPanel(self.piano_flyout, self.begin_live_piano, self.add_live_note,
-                                          self.load_piano_recording, self.save_sheet)
+                                          self.load_piano_recording, self.save_sheet, play_sound=self.play_piano_sound)
             self.piano_panel.pack(fill="both", expand=True)
             self.appearance.style_widget(self.piano_flyout)
         if not self.piano_panel.midi_devices_scanned or (
@@ -956,6 +982,7 @@ class MusicApp:
         self.show_score()
         self.cancel_sheet_load()
         self.live_notes = []
+        self.falling_button.configure(state="disabled")
         self.live_systems = 4
         self.pre_recording_labels = (self.score_name.get(), self.document_details.get(),
                                      self.document_state.get())
@@ -1034,6 +1061,7 @@ class MusicApp:
         for label, previous in zip((self.score_name, self.document_details, self.document_state),
                                    self.pre_recording_labels):
             label.set(previous)
+        self.update_falling_button()
         self.canvas.delete("score_pointer")
         if data is None:
             self.draw_template()

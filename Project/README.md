@@ -1,5 +1,10 @@
 # Cantatio matching
 
+For the local MIDI setup, open the **Project** folder in VS Code, select
+**Run Cantatio** in Run and Debug, and press **F5**. This configuration uses
+`.venv-midi/Scripts/python.exe`. If you created the full Python 3.12 environment
+described below, select **Run Cantatio (.venv312)** instead.
+
 From the repository folder in PowerShell:
 
 ```powershell
@@ -16,6 +21,46 @@ the sidebar button. Close the panel to keep following the score, then click
 the estimated position on the printed notes, and **Follow position** scrolls the
 sheet as you play. Use **Stop** to end an active match. **Done** in Settings
 returns to the page you were using.
+
+For piano practice, select **MIDI**, choose the keyboard under **Live input
+device**, then click **Start live**. A blue line marks the estimated played
+position. The follower compares successive key presses with nearby written
+notes. Pauses, key-release times and sustain pedal changes do not affect
+alignment. Keys within a written chord may arrive in any order. If you miss a
+note, keep playing: subsequent notes can resolve the position. A red notehead
+marks an expected note that was missed or replaced. A red label such as **+F#4**
+marks an extra key. The latest marks may change as the next pitches clarify
+what was played. Starting a new session clears the marks.
+
+**Play piano sound** is on by default. In **Match music** (live MIDI) or
+**Piano**, uncheck it to mute the computer's speakers or headphones. You can
+switch it while playing. Score tracking and recording continue in silence.
+
+### Falling notes
+
+Open a score and select **Falling notes** in the sidebar. Enter a BPM (quarter
+notes per minute), select your MIDI keyboard, and press **Start**. After four
+count-in clicks the printed score and piano roll advance at the selected tempo.
+Play when each bar reaches its key. Adjust **Metronome volume** while playing,
+or move it fully left to mute the clicks. **Play piano sound** controls the
+keyboard sound separately.
+
+Each key press is graded by onset time: **Perfect** within 50 ms and **Good**
+within 140 ms, early or late. Wrong keys and missed notes receive **Miss**.
+Chord members are judged individually. A wrong key in a chord's timing window
+can account for one missed member; extra keys count separately. Tied notes
+require only the first attack. At the end, the results show all three totals.
+
+In Falling notes, a written turn, mordent or trill produces individual bars
+and judgments. Auxiliary pitches follow the key, accidentals on the staff
+and accidentals attached to the sign. Written grace notes use the engraving
+engine's playback timing. When a trill has no specified attack count, practice
+uses a regular alternation within its written duration. An isolated wavy-line
+stop is interpreted as a trill on that note only.
+
+With **Follow position** enabled, the sheet brings the next page into view
+during the final two written attacks on this page. When both systems cannot
+fit at the current zoom, completing the last chord turns to the next system.
 
 Run `Project/mai.py` to open the standalone matching workspace.
 

@@ -1,0 +1,33 @@
+# Cantatio | Windows x64 | Python 3.11 (.venv-midi)
+# Run from the Project folder in PowerShell:
+# .\.venv-midi\Scripts\python.exe -m pip install -r .\requirements-midi.txt
+
+# Score display, MusicXML/MXL parsing, and PDF import
+verovio==6.4.1
+resvg-py==0.5.0
+Pillow>=10,<14
+fonttools[woff]>=4.50,<5
+partitura==1.9.0
+pypdfium2>=5,<6
+
+# Piano, metronome, and MIDI input
+numpy==1.26.4
+scipy>=1.11.4,<2
+mido>=1.3.2,<2
+python-rtmidi>=1.5.8,<2
+PyAudio>=0.2.14,<0.3
+
+# Live piano recognition with the TensorFlow model
+basic-pitch==0.4.0
+tensorflow==2.15.0
+# resampy 0.4.2 uses pkg_resources at import time.
+setuptools==80.10.2
+
+# Keep the companion CPython 3.11 Windows x64 wheel beside this file.
+--find-links .
+--only-binary pymatchmaker
+pymatchmaker[devices]==0.4.0
+
+# External software used by specific features:
+# PDF/photo score recognition: Audiveris.
+# Audio reference synthesis: native FluidSynth with a SoundFont.

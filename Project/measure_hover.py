@@ -136,6 +136,7 @@ class MeasureHover:
             item = self.canvas.create_rectangle(x1, y1, x2, y2, fill="#e8edf3", outline="", tags="measure_hover")
             self.canvas.tag_lower(item, "staff_line")
         self.active = match
+        self.canvas.tag_raise("midi_mark")
         self.canvas.tag_raise("score_pointer")
 
     def destroy(self, event):

@@ -24,6 +24,10 @@ def sidebar_icon(root, name, color):
         draw.ellipse((24, 24, 40, 40), outline=color, width=5)
     elif name == "match":
         line([(1, 8), (4, 8), (6, 4), (9, 12), (11, 7), (15, 7)])
+    elif name == "falling":
+        for x, y in ((3, 5), (8, 2), (13, 7)):
+            line([(x, y), (x, y + 4)])
+        line([(1, 14), (15, 14)])
     elif name == "piano":
         line([(2, 3), (14, 3), (14, 13), (2, 13), (2, 3)])
         for x in (6, 10):

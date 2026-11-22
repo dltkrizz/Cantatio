@@ -10,8 +10,9 @@ import xml.etree.ElementTree as ET
 from ui_components import pack_status_label
 from ui_fonts import UI_FONT
 from appearance import get_appearance
+from keyboard_midi import COMPUTER_KEYBOARD, KEYS, KEY_HINT, SHORTCUT_MASK, ComputerKeyboard
+from midi_follow import pitch_name
 
-KEYS = dict(zip("awsedftgyhujk", range(60, 73)))
 MEASURE = 16  # Four quarter-note beats, four ticks per beat.
 LENGTHS = ((16, "whole", False), (12, "half", True), (8, "half", False),
            (6, "quarter", True), (4, "quarter", False), (3, "eighth", True),
@@ -133,24 +134,27 @@ class PianoSound:
 
     def press(self, pitch):
         import numpy as np
-        import pyaudio
 
         if pitch not in self.samples:
             t = np.arange(self.rate * 2, dtype=np.float32) / self.rate
             phase = 2 * np.pi * 440 * 2 ** ((pitch - 69) / 12) * t
             tone = np.sin(phase) + 0.35 * np.sin(2 * phase) + 0.16 * np.sin(3 * phase)
             self.samples[pitch] = (0.28 * tone * np.minimum(t / 0.008, 1) * np.exp(-2.5 * t)).astype(np.float32)
+        self.open_output()
+        with self.lock:
+            self.voices[pitch] = (0, None)
+
+    def open_output(self):
         if self.stream is None:
+            import pyaudio
             self.audio = pyaudio.PyAudio()
             try:
                 self.stream = self.audio.open(format=pyaudio.paFloat32, channels=1, rate=self.rate,
-                                              output=True, stream_callback=self.mix)
+                                              output=True, frames_per_buffer=256, stream_callback=self.mix)
             except Exception:
                 self.audio.terminate()
                 self.audio = None
                 raise
-        with self.lock:
-            self.voices[pitch] = (0, None)
 
     def release(self, pitch):
         with self.lock:
@@ -187,13 +191,54 @@ class PianoSound:
         with self.lock:
             self.voices.clear()
 
+    def is_playing(self):
+        with self.lock:
+            return bool(self.voices)
+
+
+class KeyboardPreview:
+    """Let the player try the selected keyboard before starting a session."""
+    def __init__(self, owner, play_sound, show_note):
+        self.owner = owner
+        self.play_sound = play_sound
+        self.show_note = show_note
+        self.sound = PianoSound()
+        self.keyboard = None
+
+    def enable(self, active, *, focus=False):
+        if active and self.owner.winfo_viewable():
+            if self.keyboard is None:
+                self.keyboard = ComputerKeyboard(self.owner, self.receive, focus=focus)
+        else:
+            self.close()
+
+    def receive(self, message):
+        if message.type == "note_off":
+            self.sound.release(message.note)
+            return
+        self.show_note(f"Last key: {pitch_name(message.note)}")
+        if self.play_sound.get():
+            try:
+                self.sound.press(message.note)
+            except (ImportError, OSError, ValueError) as error:
+                self.play_sound.set(False)
+                self.sound.close()
+                self.show_note(f"Last key: {pitch_name(message.note)} | Audio unavailable: {error}")
+
+    def close(self):
+        if self.keyboard is not None:
+            self.keyboard.close()
+            self.keyboard = None
+            self.sound.close()
+
 
 class PianoPanel(ttk.Frame):
-    def __init__(self, parent, on_start, on_note, on_recorded, on_save):
+    def __init__(self, parent, on_start, on_note, on_recorded, on_save, *, play_sound=None):
         super().__init__(parent, padding=(10, 6))
         self.on_recorded, self.on_save = on_recorded, on_save
         self.on_start, self.on_note = on_start, on_note
         self.sound = PianoSound()
+        self.play_sound = play_sound if play_sound is not None else tk.BooleanVar(self, value=True)
         self.recording = False
         self.auto_record = False
         self.recording_xml = None
@@ -247,21 +292,30 @@ class PianoPanel(ttk.Frame):
         midi.pack(fill="x", pady=(4, 0))
         ttk.Label(midi, text="MIDI input").pack(side="left")
         ttk.Button(midi, text="Refresh", command=self.refresh_midi, style="Compact.TButton").pack(side="right")
-        self.midi_menu = ttk.Combobox(midi, textvariable=self.midi_device, values=("Off",),
+        self.midi_menu = ttk.Combobox(midi, textvariable=self.midi_device, values=("Off", COMPUTER_KEYBOARD),
                                      state="readonly", width=14, style="Device.TCombobox")
         self.midi_menu.pack(side="left", fill="x", expand=True, padx=5)
         self.midi_menu.bind("<<ComboboxSelected>>", self.connect_midi)
+        ttk.Checkbutton(self, text="Play piano sound", variable=self.play_sound,
+                        command=self.update_sound).pack(anchor="w")
         pack_status_label(self, self.midi_status, 320)
         pack_status_label(self, self.message, 395)
-        root = self.winfo_toplevel()
-        root.bind("<KeyPress>", self.key_press, add=True)
-        root.bind("<KeyRelease>", self.key_release, add=True)
-        root.bind("<FocusOut>", self.check_focus, add=True)
+        self.key_window = self.winfo_toplevel()
+        self.root_bindings = [(event, self.key_window.bind(event, callback, add=True))
+                              for event, callback in (("<KeyPress>", self.key_press),
+                                                      ("<KeyRelease>", self.key_release),
+                                                      ("<FocusOut>", self.check_focus))]
+        self.bind("<Unmap>", self.hide_keyboard, add=True)
         self.bind("<Destroy>", self.destroy_panel, add=True)
+
+    def hide_keyboard(self, event):
+        if event.widget is self and self.midi_device.get() == COMPUTER_KEYBOARD:
+            self.close_midi()
 
     def key_press(self, event):
         key = event.keysym.lower()
-        if not self.winfo_ismapped() or key not in KEYS or event.state & 0x000C:
+        if (self.midi_device.get() == COMPUTER_KEYBOARD or not self.winfo_ismapped()
+                or key not in KEYS or event.state & SHORTCUT_MASK):
             return
         if event.widget.winfo_class() in {"Entry", "TEntry", "Spinbox", "TSpinbox", "Text", "TCombobox"}:
             return
@@ -316,17 +370,17 @@ class PianoPanel(ttk.Frame):
             return
         self.midi_scan_job = None
         self.midi_devices_scanned = True
-        if error is not None:
+        choices = ("Off", COMPUTER_KEYBOARD, *ports)
+        self.midi_menu.configure(values=choices)
+        if self.midi_device.get() not in choices:
             self.close_midi()
-            self.midi_menu.configure(values=("Off",))
-            self.midi_status.set(f"MIDI unavailable: {error}")
-            return
-        self.midi_menu.configure(values=("Off", *ports))
-        if self.midi_device.get() != "Off" and self.midi_device.get() not in ports:
-            self.close_midi()
-        self.midi_status.set("" if ports else "No MIDI input devices found.")
-        preferred = self.midi_preference if self.midi_preference in ports else None
-        if auto_connect and len(ports) == 1:
+        if self.midi_device.get() == COMPUTER_KEYBOARD:
+            self.midi_status.set(KEY_HINT)
+        else:
+            self.midi_status.set(f"MIDI unavailable: {error}" if error else
+                                 "" if ports else "No hardware MIDI input found.")
+        preferred = self.midi_preference if self.midi_preference in choices else None
+        if auto_connect and preferred is None and len(ports) == 1:
             preferred = ports[0]
         if preferred is not None and self.midi_port is None:
             self.midi_device.set(preferred)
@@ -340,17 +394,21 @@ class PianoPanel(ttk.Frame):
             self.midi_status.set("")
             return
         try:
-            import mido
-
-            self.midi_port = mido.open_input(name)
+            if name == COMPUTER_KEYBOARD:
+                self.release_all()
+                self.midi_port = ComputerKeyboard(self, self.handle_keyboard_message)
+            else:
+                import mido
+                self.midi_port = mido.open_input(name)
         except (ImportError, OSError, RuntimeError, ValueError) as error:
             self.midi_status.set(f"Could not open MIDI input: {error}")
             return
         self.midi_device.set(name)
         self.midi_preference = name
         self.auto_record = not self.recording
-        self.midi_status.set("")
-        self.midi_poll_job = self.after(10, self.poll_midi)
+        self.midi_status.set(KEY_HINT if name == COMPUTER_KEYBOARD else "")
+        if name != COMPUTER_KEYBOARD:
+            self.midi_poll_job = self.after(10, self.poll_midi)
 
     def poll_midi(self):
         self.midi_poll_job = None
@@ -362,6 +420,11 @@ class PianoPanel(ttk.Frame):
             self.midi_status.set(f"MIDI disconnected: {error}")
             return
         self.midi_poll_job = self.after(10, self.poll_midi)
+
+    def handle_keyboard_message(self, message):
+        self.handle_midi_message(message)
+        if message.type == "note_on":
+            self.midi_status.set(f"Last key: {pitch_name(message.note)}")
 
     def handle_midi_message(self, message):
         if message.type == "note_on" and message.velocity:
@@ -400,10 +463,18 @@ class PianoPanel(ttk.Frame):
         if self.recording:
             self.starts[pitch] = now - self.origin
             self.on_note(pitch, recording_tick(self.starts[pitch], self.take_bpm))
+        if not self.play_sound.get():
+            return
         try:
             self.sound.press(pitch)
-        except (OSError, ImportError) as error:
+        except (OSError, ImportError, ValueError) as error:
+            self.play_sound.set(False)
+            self.sound.close()
             self.message.set(f"Audio output unavailable. Recording still works. {error}")
+
+    def update_sound(self):
+        if not self.play_sound.get():
+            self.sound.close()
 
     def release(self, source):
         pitch = self.held.pop(source, None)
@@ -474,6 +545,8 @@ class PianoPanel(ttk.Frame):
     def destroy_panel(self, event):
         if event.widget is self:
             self.cancel_midi_scan()
-            self.held.clear()
+            for sequence, binding in self.root_bindings:
+                self.key_window.unbind(sequence, binding)
             self.close_midi()
+            self.release_all()
             self.sound.close()

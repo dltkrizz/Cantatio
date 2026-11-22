@@ -9,6 +9,8 @@ import tempfile
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
 import zipfile
+from midi_follow import pitch_name
+from ornaments import index_ornaments
 
 PAGE_WIDTH = 960
 
@@ -38,7 +40,7 @@ def read_musicxml(path):
         document.unlink()
 
 
-def rasterize_pages(toolkit, progress=None, *, include_svg=True):
+def rasterize_pages(toolkit, progress=None, *, include_svg=True, ornaments=None):
     import resvg_py
     from PIL import Image
     from fontTools.ttLib import TTFont
@@ -46,12 +48,38 @@ def rasterize_pages(toolkit, progress=None, *, include_svg=True):
     pages = []
     note_count = 0
     onsets = {}
+    pitches = {}
+    measure_starts = {}
+    practice_notes = []
+    systems = []
     tempos = {0: 120}
-    for event in toolkit.renderToTimemap():
+    timemap = toolkit.renderToTimemap({"includeMeasures": True})
+    for event in timemap:
+        if "measureOn" in event:
+            measure_starts.setdefault(event["measureOn"], event["qstamp"])
         if event.get("tempo", 0) > 0:
             tempos[event["qstamp"]] = event["tempo"]
         for note in event.get("on", ()):
             onsets.setdefault(note, event["qstamp"])
+    # A grace attack can have playback timing even when its small glyph has
+    # no standalone bounding box. Build the roll from events, independently
+    # of which glyphs can be used as cursor anchors.
+    for note, onset in onsets.items():
+        pitch = toolkit.getMIDIValuesForElement(note).get("pitch")
+        if pitch is None:
+            continue
+        pitches[note] = pitch
+        timing = toolkit.getTimesForElement(note)
+        duration, unit = timing["qfracDuration"][0]
+        tied, tie_unit = timing["qfracTiedDuration"][0]
+        if tied < 0:
+            continue
+        length = duration / unit + tied / tie_unit
+        ornament = ornaments.get(note) if ornaments else None
+        if ornament and length > 0:
+            practice_notes.extend(ornament.attacks(onset, length, pitch))
+        else:
+            practice_notes.append((onset, length, pitch))
     with tempfile.TemporaryDirectory() as directory:
         fonts = {}
         for number in range(1, toolkit.getPageCount() + 1):
@@ -87,16 +115,43 @@ def rasterize_pages(toolkit, progress=None, *, include_svg=True):
             from measure_hover import measure_bounds
             centers = {}
             measures = measure_bounds(root, PAGE_WIDTH, height, centers)
+            positions = []
+            for note, position in centers.items():
+                if note not in onsets:
+                    continue
+                positions.append((onsets[note], *position, pitches.get(note)))
+            boxes = {m["id"]: m["bounds"] for m in measures}
+            for group in root.iter():
+                if group.get("class") != "system":
+                    continue
+                anchors = {}
+                bounds = []
+                for element in group.iter():
+                    ident = element.get("id")
+                    if ident in boxes and ident in measure_starts:
+                        bounds.append(boxes[ident])
+                        anchors[measure_starts[ident]] = boxes[ident][0]
+                if not bounds:
+                    continue
+                first = min(anchors)
+                for element in group.iter():
+                    ident = element.get("id")
+                    if ident in centers and ident in onsets:
+                        anchors[onsets[ident]] = centers[ident][0]
+                systems.append({"page": number - 1, "start": first, "anchors": sorted(anchors.items()),
+                                "bounds": (min(b[0] for b in bounds), min(b[1] for b in bounds),
+                                           max(b[2] for b in bounds), max(b[3] for b in bounds))})
             page = {"png": png, "width": PAGE_WIDTH, "height": height, "measures": measures,
-                    "note_positions": [(onsets[note], *position)
-                                       for note, position in centers.items() if note in onsets]}
+                    "note_positions": positions}
             if include_svg:
                 page["svg"] = svg
             pages.append(page)
             if progress:
                 progress({"message": f"Rendered page {number} of {toolkit.getPageCount()}",
                           "completed": number, "total": toolkit.getPageCount()})
-    return pages, note_count, sorted(tempos.items())
+    practice = {"notes": sorted(practice_notes), "systems": systems,
+                "end": max((e["qstamp"] for e in timemap), default=0)}
+    return pages, note_count, sorted(tempos.items()), practice
 
 
 def load_sheet(path, progress=None, *, include_svg=True):
@@ -136,13 +191,19 @@ def load_sheet(path, progress=None, *, include_svg=True):
         # Native filename handling can fail on non-ASCII Windows paths.
         xml_data = read_musicxml(path)
     root = ET.fromstring(xml_data)
+    ornaments = index_ornaments(root)
+    if ornaments:
+        if root.tag.startswith("{"):
+            ET.register_namespace("", root.tag[1:].split("}", 1)[0])
+        xml_data = ET.tostring(root, encoding="unicode")
     title = next((element.text.strip() for tag in ("work-title", "movement-title")
                   for element in root.iter() if element.tag.split("}")[-1] == tag and element.text and element.text.strip()), path.stem)
     loaded = toolkit.loadData(xml_data)
     if not loaded or toolkit.getPageCount() < 1:
         raise ValueError("The engraving engine could not read this score. Choose a valid MusicXML or MIDI file.")
-    pages, note_count, tempos = rasterize_pages(toolkit, progress, include_svg=include_svg)
-    return {"title": title, "pages": pages, "note_count": note_count, "tempos": tempos}
+    pages, note_count, tempos, practice = rasterize_pages(toolkit, progress, include_svg=include_svg,
+                                                         ornaments=ornaments)
+    return {"title": title, "pages": pages, "note_count": note_count, "tempos": tempos, "practice": practice}
 
 
 def score_display_width(viewport, zoom):
@@ -197,6 +258,8 @@ def draw_sheet(canvas, sheet, ink="#17243a", *, zoom=1, prepared=None):
     note_positions = {}
     note_widths = {}
     note_images = {}
+    pitch_images = {}
+    onset_pages = {}
     for number, (page, image) in enumerate(zip(sheet["pages"], images), 1):
         width, height = page_images[number - 1].size
         ratio = width / page["width"]
@@ -215,12 +278,19 @@ def draw_sheet(canvas, sheet, ink="#17243a", *, zoom=1, prepared=None):
             px, py = round(x * ratio), round(note_y * ratio)
             position = (left + x * ratio, y + note_y * ratio)
             note_positions.setdefault(quarter, []).append(position)
+            onset_pages[quarter] = number
             if dimensions:
                 note_widths[position] = max(1, round(dimensions[0] * ratio))
             half_width, half_height = max(3, round(7 * ratio)), max(2, round(5 * ratio))
             box = (max(0, px - half_width), max(0, py - half_height),
                    min(width, px + half_width), min(height, py + half_height))
             note_images.setdefault(quarter, []).append((page_images[number - 1], box, left, y))
+            if len(dimensions) >= 2:
+                head_width = max(2, round(dimensions[0] * ratio / 2))
+                head_height = max(1, round(head_width * .70))
+                head = (px - head_width, py - head_height, px + head_width + 1, py + head_height + 1)
+                pitch_images.setdefault((quarter, dimensions[1]), []).append(
+                    (page_images[number - 1], head, left, y))
         y += height + 44
     canvas.configure(scrollregion=(0, 0, scroll_width, y + 20))
     canvas.xview_moveto(0)
@@ -231,6 +301,9 @@ def draw_sheet(canvas, sheet, ink="#17243a", *, zoom=1, prepared=None):
     canvas.score_note_images = note_images
     canvas.score_red_notes = (None, [])
     canvas.score_onsets = sorted(note_positions)
+    canvas.score_pitch_images = pitch_images
+    canvas.score_mark_items = {}
+    canvas.score_onset_pages = onset_pages
     canvas.score_tempos = sheet.get("tempos", [(0, 120)])
     canvas.score_staff_bounds = [region["bounds"] for region in regions]
 
@@ -299,21 +372,62 @@ def _pointer_span(canvas, onset):
     return x, min(y for _, y in notes) - 35, max(y for _, y in notes) + 35
 
 
-def _red_note_images(canvas, onset):
+def _red_crop(canvas, page, box, left, top):
     from PIL import Image, ImageOps, ImageTk
 
+    ink = ImageOps.invert(page.crop(box).convert("L"))
+    colored = Image.new("RGBA", ink.size, (220, 28, 28))
+    colored.putalpha(ink)
+    return left + box[0], top + box[1], ImageTk.PhotoImage(colored, master=canvas)
+
+
+def _red_note_images(canvas, onset):
     if getattr(canvas, "score_red_notes", (None, []))[0] != onset:
-        images = []
-        for page, box, left, top in getattr(canvas, "score_note_images", {}).get(onset, ()):
-            ink = ImageOps.invert(page.crop(box).convert("L"))
-            colored = Image.new("RGBA", ink.size, (220, 28, 28))
-            colored.putalpha(ink)
-            images.append((left + box[0], top + box[1], ImageTk.PhotoImage(colored, master=canvas)))
+        images = [_red_crop(canvas, *crop)
+                  for crop in getattr(canvas, "score_note_images", {}).get(onset, ())]
         canvas.score_red_notes = (onset, images)
     return canvas.score_red_notes[1]
 
 
-def draw_score_pointer(canvas, quarter, follow=False, wrong=False):
+def draw_midi_marks(canvas, marks):
+    """Reconcile red noteheads and extra-key labels with the latest alignment."""
+    items = getattr(canvas, "score_mark_items", None)
+    if items is None or items.keys() == marks:
+        return
+    for key in items.keys() - marks:
+        for item, _ in items.pop(key):
+            canvas.delete(item)
+    onsets = canvas.score_onsets
+    for key in sorted(marks - items.keys()):
+        quarter, pitch, kind = key
+        index = bisect_left(onsets, quarter - .001)
+        if index >= len(onsets) or abs(onsets[index] - quarter) > .001:
+            continue
+        onset = onsets[index]
+        items[key] = []
+        if kind == "missing":
+            for crop in canvas.score_pitch_images.get((onset, pitch), ()):
+                x, y, photo = _red_crop(canvas, *crop)
+                item = canvas.create_image(x, y, image=photo, anchor="nw", tags="midi_mark")
+                items[key].append((item, photo))
+        else:
+            x, top, _ = _pointer_span(canvas, onset)
+            item = canvas.create_text(x, top, text="+" + pitch_name(pitch), anchor="s",
+                                      fill="#c22532", font=(UI_FONT, 9, "bold"), tags="midi_mark")
+            items[key].append((item, None))
+    # Multiple surplus keys at one onset share the same horizontal position.
+    extras = {}
+    for key, entries in sorted(items.items()):
+        if key[2] == "extra" and entries:
+            extras.setdefault(key[0], []).append(entries[0][0])
+    for quarter, labels in extras.items():
+        onset = onsets[bisect_left(onsets, quarter - .001)]
+        x, top, _ = _pointer_span(canvas, onset)
+        for row, item in enumerate(labels):
+            canvas.coords(item, x, top - row * 15)
+
+
+def draw_score_pointer(canvas, quarter, follow=False, wrong=False, midi=False, chord_done=False):
     from PIL import Image, ImageTk
 
     canvas.delete("score_pointer")
@@ -339,6 +453,10 @@ def draw_score_pointer(canvas, quarter, follow=False, wrong=False):
             fraction = (quarter - onset) / (next_onset - onset)
             x += fraction * (next_x - x)
     color = (220, 28, 28, 13) if wrong else (0, 0, 0, 13)
+    if midi:
+        color = (32, 100, 185, 180)
+        width = max(2, round(note_width / 4))
+        x -= note_width / 2 + width
     size = (width, max(1, round(bottom - top)))
     key = (size, color)
     cached = getattr(canvas, "score_bar_image", (None, None))
@@ -347,7 +465,7 @@ def draw_score_pointer(canvas, quarter, follow=False, wrong=False):
         canvas.score_bar_image = (key, photo)
     canvas.create_image(x - size[0] / 2, top, image=canvas.score_bar_image[1],
                         anchor="nw", tags="score_pointer")
-    if wrong:
+    if wrong and not midi:
         for note_x, note_y, photo in _red_note_images(canvas, onset):
             canvas.create_image(note_x, note_y, image=photo, anchor="nw", tags="score_pointer")
     if follow:
@@ -357,5 +475,22 @@ def draw_score_pointer(canvas, quarter, follow=False, wrong=False):
         if x < view_left or x > view_left + canvas.winfo_width():
             canvas.xview_moveto(max(0, (x - start_x - canvas.winfo_width() / 3) / (end_x - start_x)))
         view_top = canvas.canvasy(0)
-        if y - 24 < view_top or y + 24 > view_top + canvas.winfo_height():
-            canvas.yview_moveto(max(0, (y - start - canvas.winfo_height() / 3) / (end - start)))
+        height = canvas.winfo_height()
+        pages = getattr(canvas, "score_onset_pages", {})
+        if midi and quarter is not None:
+            for upcoming in onsets[index + 1:index + 3]:
+                if pages.get(upcoming) != pages.get(onset):
+                    next_x, next_top, next_bottom = _pointer_span(canvas, upcoming)
+                    # Reveal the next system while keeping this one readable.
+                    # At high zoom, turn fully once the last chord is complete.
+                    target = min(top - 24, max(view_top, next_bottom + 24 - height))
+                    if chord_done and upcoming == onsets[index + 1]:
+                        if next_bottom + 24 > target + height:
+                            target = next_top - 24
+                        left = canvas.canvasx(0)
+                        if not left <= next_x <= left + canvas.winfo_width():
+                            canvas.xview_moveto(max(0, (next_x - start_x - 24) / (end_x - start_x)))
+                    canvas.yview_moveto(max(0, (min(target, end - height) - start) / (end - start)))
+                    return
+        if y - 24 < view_top or y + 24 > view_top + height:
+            canvas.yview_moveto(max(0, (y - start - height / 3) / (end - start)))

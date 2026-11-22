@@ -46,12 +46,113 @@ def load_notes(path):
     return result
 
 
-def check_midi_notes(connection, score_file, performance_file=None, device_name_or_index=None):
-    from matchmaker.features.midi import PitchProcessor
-    from matchmaker.io.midi import MidiStream
-    stream = MidiStream(processor=PitchProcessor(return_pitch_list=True, piano_range=False),
-                        file_path=performance_file, port=device_name_or_index)
-    check_score_notes(connection, score_file, stream, "MIDI", performance_file)
+def listen_with_piano(port, enabled, connection, match_pitch):
+    """Use one MIDI port for monitoring and alignment. Check mute even while keys are held."""
+    from piano import PianoSound
+
+    sound = PianoSound()
+    result = None
+    try:
+        while not port.closed:
+            if not enabled.is_set() and sound.stream is not None:
+                sound.close()
+            for msg in port.iter_pending():
+                if msg.type not in ("note_on", "note_off"):
+                    continue
+                attack = msg.type == "note_on" and msg.velocity > 0
+                if enabled.is_set():
+                    if attack and result is None:
+                        try:
+                            sound.press(msg.note)
+                        except (ImportError, OSError, ValueError) as error:
+                            enabled.clear()
+                            sound.close()
+                            connection.send(("sound_error", str(error)))
+                    elif not attack:
+                        sound.release(msg.note)
+                if attack and result is None:
+                    result = match_pitch(msg.note)
+            # Let the final chord ring and respond to key releases before the
+            # worker exits. A held key also ends with the synth sample's decay.
+            if result is not None and not sound.is_playing():
+                break
+            time.sleep(.004)
+        return result
+    finally:
+        sound.close()
+
+
+class KeyboardMidiPort:
+    closed = False
+
+    def __init__(self, events):
+        self.events = events
+
+    def iter_pending(self):
+        while True:
+            try:
+                yield self.events.get_nowait()
+            except Empty:
+                return
+
+
+def check_midi_notes(connection, score_file, performance_file=None, device_name_or_index=None,
+                     score_pointer=True, play_sound=None, keyboard_events=None):
+    import mido
+    from midi_follow import MidiFollower, pitch_name
+
+    part = load_score_part(score_file)
+    chords = {}
+    for note in part.note_array():
+        chords.setdefault(float(note["onset_beat"]), set()).add(int(note["pitch"]))
+    beats = sorted(chords)
+    follower = MidiFollower(chords[b] for b in beats)
+    beat_to_time, quarter_map = part.inv_beat_map, part.quarter_map
+    origin = quarter_map(part.first_point.t)
+    quarters = [float(quarter_map(beat_to_time(b)) - origin) for b in beats]
+    positions = quarters if score_pointer else beats
+
+    def display_marks(marks):
+        return [(positions[i], pitch, kind) for i, pitch, kind in sorted(marks)]
+
+    def match_pitch(pitch):
+        step, added, removed, finished = follower.press(pitch)
+        if added or removed:
+            connection.send(("note_marks", (display_marks(added), display_marks(removed))))
+        connection.send(("wrong_note", step.wrong))
+        connection.send(("chord_done", follower.next_index > step.onset))
+        connection.send(("quarter", quarters[step.onset]))
+        connection.send(("beat", beats[step.onset]))
+        connection.send(("status", f"Unexpected {pitch_name(pitch)}." if step.wrong else prompt))
+        return beats[step.onset] if finished else None
+
+    def follow(messages):
+        for msg in messages:
+            if msg.type == "note_on" and msg.velocity > 0:
+                result = match_pitch(msg.note)
+                if result is not None:
+                    return result
+        return None
+
+    if performance_file:
+        # play() paces the display. The follower receives only ordered key presses.
+        prompt = "Matching MIDI file..."
+        connection.send(("status", prompt))
+        result = follow(mido.MidiFile(performance_file).play())
+    elif keyboard_events is not None:
+        prompt = "Listening to computer keyboard."
+        connection.send(("status", prompt))
+        result = listen_with_piano(KeyboardMidiPort(keyboard_events), play_sound, connection, match_pitch)
+    else:
+        ports = mido.get_input_names()
+        if not ports:
+            raise ValueError("No MIDI input ports found. Connect a keyboard and click Refresh.")
+        with mido.open_input(device_name_or_index or ports[0]) as port:
+            prompt = f"Listening to {port.name}."
+            connection.send(("status", prompt))
+            result = (listen_with_piano(port, play_sound, connection, match_pitch)
+                      if play_sound is not None else follow(port))
+    connection.send(("complete", result))
 
 
 class AudioPitchProcessor:
@@ -218,9 +319,9 @@ def run_job(connection, kind, options, cancelled=None):
             validate_match(options["score_file"], options["input_type"], options.get("performance_file"))
             connection.send(("status", "Preparing reference and input stream..."))
             score_pointer = options.pop("score_pointer", False)
-            if score_pointer and options["input_type"] == "midi":
+            if options["input_type"] == "midi":
                 midi_options = {key: value for key, value in options.items() if key != "input_type"}
-                check_midi_notes(connection, **midi_options)
+                check_midi_notes(connection, **midi_options, score_pointer=score_pointer)
                 return
             if score_pointer and options["input_type"] == "audio" and not options.get("performance_file"):
                 check_audio_notes(connection, options["score_file"], options.get("device_name_or_index"))
@@ -297,17 +398,34 @@ class Job:
     """A fresh pipe per run avoids stale updates after restart."""
     def __init__(self, kind, **options):
         context = mp.get_context("spawn")
+        self.sound_enabled = None
+        if "play_sound" in options:
+            self.sound_enabled = context.Event()
+            self.set_sound(options["play_sound"])
+            options["play_sound"] = self.sound_enabled
         self.connection, sender = context.Pipe(duplex=False)
         self.cancelled = context.Event() if kind == "scan" else None
+        self.keyboard_events = None
+        if options.pop("computer_keyboard", False):
+            self.keyboard_events = context.Queue()
+            options["keyboard_events"] = self.keyboard_events
         self.process = context.Process(target=run_job, args=(sender, kind, options, self.cancelled), daemon=True)
         try:
             self.process.start()
         except Exception:
             self.connection.close()
+            if self.keyboard_events is not None:
+                self.keyboard_events.close()
             raise
         finally:
             sender.close()
         self.terminal = False
+
+    def set_sound(self, enabled):
+        if enabled:
+            self.sound_enabled.set()
+        else:
+            self.sound_enabled.clear()
 
     def poll(self):
         events = []
@@ -348,5 +466,8 @@ class Job:
             self.process.kill()
             self.process.join(timeout=0.2)
         self.connection.close()
+        if self.keyboard_events is not None:
+            self.keyboard_events.cancel_join_thread()
+            self.keyboard_events.close()
         if not self.process.is_alive():
             self.process.close()

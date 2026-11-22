@@ -30,7 +30,12 @@ def ensure_ui_fonts(widget):
         import ctypes
         for path in FONT_FOLDER.glob("*.ttf"):
             if not ctypes.windll.gdi32.AddFontResourceExW(str(path.resolve()), 0x10, 0):
-                raise RuntimeError(f"Could not load the interface font: {path.name}")
+                # GDI may not see a sandboxed workspace path. Register the
+                # same font bytes privately so the editor can still open.
+                data = path.read_bytes()
+                count = ctypes.c_uint()
+                if not ctypes.windll.gdi32.AddFontMemResourceEx(data, len(data), None, ctypes.byref(count)):
+                    raise RuntimeError(f"Could not load the interface font: {path.name}")
     for name in tkfont.names(root):
         if name.startswith("Tk"):
             tkfont.nametofont(name, root=root).configure(family=UI_FONT)
