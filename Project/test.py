@@ -1,5 +1,6 @@
 from ui_fonts import UI_FONT
 from concurrent.futures import ThreadPoolExecutor
+import json
 import tkinter as tk
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
@@ -74,6 +75,8 @@ class MusicApp:
         self.pending_import = None
         self.entry_animations = {}
         self.sidebar_icon_updates = {}
+        self.information_window = None
+        self.falling_panel = None
 
         self.chrome = WindowChrome(self.root)
         self.chrome.fit_initial_window(1280, 840)
@@ -96,6 +99,7 @@ class MusicApp:
         self.root._cantatio_settings_handler = self.open_settings
         self.appearance.apply()
         self.draw_template()
+        self.create_library_home(body)
 
     def create_title_bar(self):
         bar = self.title_bar = tk.Frame(self.root, bg=self.COLORS["ink"], height=56, highlightthickness=0)
@@ -117,6 +121,212 @@ class MusicApp:
         self.root.bind("<Escape>", self.escape_loading, add=True)
         self.root.bind("<F11>", self.toggle_fullscreen)
         bar.bind("<Configure>", self.fit_title_controls, add=True)
+        ttk.Button(bar, text="Information", command=self.show_information).pack(side="right", padx=8)
+        ttk.Button(bar, text="Settings", command=self.open_settings).pack(side="right", padx=4)
+        ttk.Button(bar, text="Navigation", command=self.show_library).pack(side="right", padx=4)
+
+    def create_library_home(self, body):
+        self.library_file = Path.home() / ".cantatio-library.json"
+        try:
+            saved = json.loads(self.library_file.read_text(encoding="utf-8"))
+            self.recent_files = [str(Path(p)) for p in saved
+                                 if isinstance(p, str) and not self.is_temporary_composition(p)]
+        except (OSError, ValueError, TypeError):
+            self.recent_files = []
+        self.sidebar.pack_forget()
+        self.page_host.pack_forget()
+        self.document_sidebar.pack_forget()
+        self.home = tk.Frame(body, bg=self.COLORS["workspace"])
+        self.home.pack(fill="both", expand=True)
+        for column in (0, 1):
+            self.home.grid_columnconfigure(column, weight=1, uniform="home", minsize=320)
+        self.home.grid_rowconfigure(0, weight=1)
+        left = tk.Frame(self.home, bg="white", padx=32, pady=28)
+        left.grid(row=0, column=0, sticky="nsew")
+        tk.Label(left, text="Your library", bg="white", fg=self.COLORS["ink"],
+                 font=(UI_FONT, 22, "bold")).pack(anchor="w")
+        tk.Label(left, text="Open a score or pick up where you left off.", bg="white",
+                 fg=self.COLORS["muted"], font=(UI_FONT, 10)).pack(anchor="w", pady=(6, 16))
+        ttk.Button(left, text="Open a file", command=self.open_library_file).pack(anchor="w")
+        tk.Label(left, text="RECENTLY OPENED", bg="white", fg=self.COLORS["muted"],
+                 font=(UI_FONT, 9, "bold")).pack(anchor="w", pady=(24, 8))
+        self.recent_list = tk.Frame(left, bg="white")
+        self.recent_list.pack(fill="both", expand=True)
+        self.library_status = tk.StringVar(value="")
+        tk.Label(left, textvariable=self.library_status, bg="white", fg=self.COLORS["muted"],
+                 wraplength=420, justify="left").pack(anchor="w", pady=(8, 0))
+
+        right = tk.Frame(self.home, bg=self.COLORS["workspace"], padx=32, pady=28)
+        right.grid(row=0, column=1, sticky="nsew")
+        tk.Label(right, text="Choose a mode", bg=self.COLORS["workspace"], fg=self.COLORS["ink"],
+                 font=(UI_FONT, 22, "bold")).pack(anchor="w")
+        tk.Label(right, text="Open a score to practice, or start composing any time.",
+                 bg=self.COLORS["workspace"], fg=self.COLORS["muted"]).pack(anchor="w", pady=(6, 18))
+        self.home_practice = ttk.Button(right, text="Practice mode", style="PracticeMode.TButton",
+                                        command=self.start_practice, state="disabled")
+        self.home_practice.pack(fill="x", pady=5)
+        self.home_falling = ttk.Button(right, text="Falling notes", style="FallingMode.TButton",
+                                       command=self.start_falling, state="disabled")
+        self.home_falling.pack(fill="x", pady=5)
+        self.home_compose = ttk.Button(right, text="Compose Music", style="ComposeMode.TButton",
+                                       command=self.start_compose)
+        self.home_compose.pack(fill="x", pady=5)
+        self.refresh_recent_files()
+
+    @staticmethod
+    def is_temporary_composition(path):
+        return any(parent.name.startswith("cantatio-piano-") for parent in Path(path).parents)
+
+    def persist_recent_files(self):
+        try:
+            self.library_file.write_text(json.dumps(self.recent_files, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def refresh_recent_files(self):
+        for child in self.recent_list.winfo_children():
+            child.destroy()
+        self.recent_files = [p for p in self.recent_files
+                             if Path(p).is_file() and not self.is_temporary_composition(p)][:20]
+        self.persist_recent_files()
+        if not self.recent_files:
+            tk.Label(self.recent_list, text="Your opened scores will appear here.", bg="white",
+                     fg=self.COLORS["muted"]).pack(anchor="w")
+        for path in self.recent_files:
+            ttk.Button(self.recent_list, text=Path(path).name,
+                       command=lambda p=path: self.load_from_library(p)).pack(fill="x", pady=2)
+        self.home_practice.configure(state="normal" if self.sheet else "disabled")
+        practice = (self.sheet or {}).get("practice", {})
+        ready = bool(practice.get("notes") and practice.get("systems"))
+        self.home_falling.configure(state="normal" if ready else "disabled")
+
+    def remember_score(self, path):
+        if not path or self.is_temporary_composition(path):
+            return
+        resolved = str(Path(path).resolve())
+        self.recent_files = [resolved] + [p for p in self.recent_files if p != resolved]
+        self.recent_files = self.recent_files[:20]
+        self.persist_recent_files()
+        self.refresh_recent_files()
+
+    def load_from_library(self, path):
+        if Path(path).is_file():
+            self.library_status.set(f"Opening {Path(path).name}…")
+            self.load_score(path)
+        else:
+            self.library_status.set("That file is no longer available. Choose another file.")
+            self.refresh_recent_files()
+
+    def open_library_file(self):
+        path = filedialog.askopenfilename(parent=self.root, title="Choose a score file",
+            filetypes=[("Scores, PDFs, and images", " ".join(
+                f"*{s}" for s in sorted(SCORE_SUFFIXES | SCAN_SUFFIXES))), ("All files", "*.*")])
+        if path:
+            self.load_from_library(path)
+
+    def show_library(self):
+        if self.active_page == "match" and self.match_window is not None:
+            self.match_window.stop()
+            self.close_match_panel()
+        if self.falling_panel is not None and self.falling_panel.winfo_exists():
+            self.falling_panel.destroy()
+            self.falling_panel = None
+        if self.piano_panel is not None:
+            self.close_piano()
+        self.home.pack(fill="both", expand=True)
+        self.page_host.pack_forget()
+        self.document_sidebar.pack_forget()
+        self.refresh_recent_files()
+
+    def show_information(self):
+        if self.information_window is not None and self.information_window.winfo_exists():
+            self.information_window.destroy()
+            self.information_window = None
+            return
+        window = tk.Toplevel(self.root)
+        self.information_window = window
+        window.title("Cantatio | Information")
+        window.transient(self.root)
+        window.geometry("560x520")
+        outer = ttk.Frame(window, padding=18)
+        outer.pack(fill="both", expand=True)
+        ttk.Label(outer, text="How to use Cantatio", font=(UI_FONT, 18, "bold")).pack(anchor="w", pady=(0, 10))
+        scroller = ttk.Frame(outer)
+        scroller.pack(fill="both", expand=True)
+        canvas = tk.Canvas(scroller, highlightthickness=0)
+        scroll = ttk.Scrollbar(scroller, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+        body = tk.Frame(canvas, padx=8, pady=4)
+        item = canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(item, width=e.width))
+        cards = []
+        for title, detail in (
+            ("Library", "Open MusicXML, MIDI, PDF, or score images. Reopen a file from Recently opened."),
+            ("Practice mode", "Choose MIDI or audio input, then start live matching or match a performance file. Follow position tracks the score."),
+            ("Falling notes", "Choose a tempo and MIDI keyboard, press Start, then play notes as they reach the keyboard."),
+            ("Compose Music", "Record notes on a blank sheet. Stop to preview the take; use Save MusicXML to export it."),
+            ("Settings", "Choose Light, Dark, or Midnight. The selection is saved for the next session."),
+        ):
+            card = tk.Frame(body, padx=12, pady=8)
+            card.pack(fill="x", pady=(8, 0))
+            head = tk.Label(card, text=title, font=(UI_FONT, 11, "bold"))
+            head.pack(anchor="w")
+            detail_label = tk.Label(card, text=detail, wraplength=460, justify="left")
+            detail_label.pack(anchor="w", pady=(2, 0))
+            cards.append((card, head, detail_label))
+        def theme_info(p):
+            window.configure(bg=p["workspace"])
+            canvas.configure(bg=p["workspace"])
+            body.configure(bg=p["workspace"])
+            for card, head, detail in cards:
+                card.configure(bg=p["surface"])
+                head.configure(bg=p["surface"], fg=p["text"])
+                detail.configure(bg=p["surface"], fg=p["muted"])
+        self.appearance.subscribe(window, theme_info)
+        theme_info(self.appearance.palette)
+        def bind_wheel(widget):
+            widget.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"), add=True)
+            for child in widget.winfo_children():
+                bind_wheel(child)
+        bind_wheel(body)
+        ttk.Button(outer, text="Close", command=window.destroy).pack(anchor="e", pady=(10, 0))
+        window.bind("<Destroy>", lambda e: setattr(self, "information_window", None)
+                    if e.widget is window else None, add=True)
+
+    def enter_editor(self):
+        self.home.pack_forget()
+        self.sidebar.pack_forget()
+        self.page_host.pack(side="left", fill="both", expand=True)
+        self.document_sidebar.pack(side="right", fill="y")
+        if self.falling_panel is None or not self.falling_panel.winfo_exists():
+            self.workspace_scrollbar.pack(side="right", fill="y")
+            self.workspace_viewport.pack(side="left", fill="both", expand=True)
+        self.show_score()
+
+    def start_practice(self):
+        if self.sheet is not None:
+            if self.falling_panel is not None and self.falling_panel.winfo_exists():
+                self.falling_panel.destroy()
+                self.falling_panel = None
+            self.enter_editor()
+            self.open_match_workspace()
+
+    def start_falling(self):
+        if self.sheet is not None:
+            self.enter_editor()
+            self.open_falling_notes()
+
+    def start_compose(self):
+        if self.falling_panel is not None and self.falling_panel.winfo_exists():
+            self.falling_panel.destroy()
+            self.falling_panel = None
+        self.enter_editor()
+        if self.sheet is not None:
+            self.new_sheet()
+        self.toggle_piano()
 
     def create_title_button(self, bar, icon, command, *, close=False):
         button = tk.Button(bar, text=icon, command=command, font=("Segoe UI Symbol", 11),
@@ -171,13 +381,13 @@ class MusicApp:
         tk.Label(sidebar, text="Workspace", bg="white", fg=self.COLORS["muted"],
                  font=(UI_FONT, 9, "bold")).pack(anchor="w", padx=6, pady=(0, 6))
 
-        self.match_button = ttk.Button(sidebar, text="Match music", style="Session.Nav.TButton",
+        self.match_button = ttk.Button(sidebar, text="Practice mode", style="Session.Nav.TButton",
                                        command=self.open_match_workspace)
         self.match_button.pack(fill="x", pady=2)
         self.falling_button = ttk.Button(sidebar, text="Falling notes", style="Session.Nav.TButton",
                                          command=self.open_falling_notes, state="disabled")
         self.falling_button.pack(fill="x", pady=2)
-        self.piano_button = ttk.Button(sidebar, text="Piano", style="Session.Nav.TButton",
+        self.piano_button = ttk.Button(sidebar, text="Compose Music", style="Session.Nav.TButton",
                                        command=self.toggle_piano)
         self.piano_button.pack(fill="x", pady=2)
         self.open_button = ttk.Button(sidebar, text="Open score", style="Nav.TButton",
@@ -308,6 +518,9 @@ class MusicApp:
         horizontal = ttk.Scrollbar(workspace, orient="horizontal", style="Workspace.Horizontal.TScrollbar")
         viewport = tk.Frame(workspace, bg=self.COLORS["workspace"], highlightthickness=0)
         viewport.pack(side="left", fill="both", expand=True)
+        self.workspace_viewport = viewport
+        self.workspace_scrollbar = scrollbar
+        self.workspace_horizontal = horizontal
 
         def show_horizontal_scrollbar(first, last):
             horizontal.set(first, last)
@@ -572,6 +785,16 @@ class MusicApp:
         self.canvas.yview_moveto(0)
         self.status.set("Open a score, then choose Match music")
 
+    def reset_composition(self):
+        if self.live_timer is not None:
+            self.root.after_cancel(self.live_timer)
+            self.live_timer = None
+        self.live_notes = None
+        self.live_systems = 4
+        self.canvas.delete("score_pointer")
+        self.canvas.delete("midi_mark")
+        self.new_sheet()
+
     def open_score(self):
         if self.live_notes is not None:
             self.status.set("Stop recording before opening another score.")
@@ -601,6 +824,7 @@ class MusicApp:
         if self.open_score_panel is not None:
             self.score_drop.disable()
             self.cancel_entry_animation(self.open_score_panel)
+            self.open_score_panel.pack_forget()
             self.open_score_panel.place_forget()
             self.update_sidebar_selection()
 
@@ -721,11 +945,14 @@ class MusicApp:
         self.sheet_poll = self.root.after(50, self.poll_sheet)
 
     def finish_score_import(self, sheet, prepared=None):
+        opened_path = self.pending_score
         draw_sheet(self.canvas, sheet, self.COLORS["ink"], zoom=self.score_zoom / 100, prepared=prepared)
         self.canvas.itemconfigure("document_title", fill=self.appearance.palette["text"])
         self.sheet = sheet
         self.recognized_score = self.pending_recognized_score
         self.score_file = self.recognized_score or self.pending_score
+        self.remember_score(opened_path)
+        self.library_status.set(f"{Path(opened_path).name} is ready. Choose a mode.")
         self.score_name.set(Path(self.pending_score).name)
         pages = len(sheet["pages"])
         self.document_details.set(
@@ -832,15 +1059,33 @@ class MusicApp:
         if self.piano_panel is not None:
             self.close_piano()
             self.piano_panel.close_midi()
-        FallingNotes(self.root, self.sheet, self.play_piano_sound)
+        if self.falling_panel is not None and self.falling_panel.winfo_exists():
+            self.falling_panel.destroy()
+        self.falling_panel = FallingNotes(self.workspace, self.sheet, self.play_piano_sound)
+        self.document_sidebar.pack_forget()
+        self.workspace_scrollbar.pack_forget()
+        self.workspace_horizontal.pack_forget()
+        self.workspace_viewport.pack_forget()
+        self.falling_panel.pack(fill="both", expand=True)
 
     def open_settings(self):
-        if self.active_page != "settings":
+        from_home = self.home.winfo_manager() == "pack"
+        if from_home:
+            self.settings_return = "home"
+            self.home.pack_forget()
+            self.page_host.pack(side="left", fill="both", expand=True)
+        elif self.active_page != "settings":
             self.settings_return = self.active_page
         if self.settings_page is None or not self.settings_page.winfo_exists():
             self.settings_page = self.appearance.build_settings(
-                self.page_host, on_done=lambda: self.show_page(self.settings_return))
+                self.page_host, on_done=self.return_from_settings)
         self.show_page("settings")
+
+    def return_from_settings(self):
+        if self.settings_return == "home":
+            self.show_library()
+        else:
+            self.show_page(self.settings_return)
 
     def open_match_workspace(self):
         if self.sheet_job is not None or self.live_notes is not None:
@@ -853,7 +1098,7 @@ class MusicApp:
             self.piano_panel.close_midi()
         from matching_ui import MatchWorkspace
         if self.match_panel is None:
-            self.match_panel = self.create_workspace_flyout("Match music")
+            self.match_panel = self.create_workspace_flyout("Practice mode")
             self.match_window = MatchWorkspace(self.match_panel, self.score_file, score_canvas=self.canvas,
                                                play_sound=self.play_piano_sound)
             self.match_window.pack(fill="both", expand=True)
@@ -865,6 +1110,7 @@ class MusicApp:
 
     def close_match_panel(self):
         self.cancel_entry_animation(self.match_panel)
+        self.match_panel.pack_forget()
         self.match_panel.place_forget()
         self.update_sidebar_selection()
 
@@ -881,9 +1127,12 @@ class MusicApp:
 
     def show_workspace_flyout(self, panel):
         self.cancel_entry_animation(panel)
-        self.place_workspace_flyout(panel)
+        panel.place_forget()
+        panel.pack(side="left", fill="y", before=self.workspace_viewport)
+        panel.configure(width=440)
+        panel.pack_propagate(False)
         self.update_sidebar_selection()
-        self.entry_animations[panel] = self.root.after_idle(self.finish_showing_flyout, panel)
+        panel.header_label.place_configure(x=10)
 
     def finish_showing_flyout(self, panel):
         self.entry_animations.pop(panel, None)
@@ -924,17 +1173,10 @@ class MusicApp:
         )
 
     def dismiss_workspace_flyouts(self, event):
-        target = str(event.widget)
-        for panel, anchor, close in self.workspace_flyouts():
-            if panel is None or not panel.winfo_manager():
-                continue
-            if target != str(anchor) and target != str(panel) and not target.startswith(f"{panel}."):
-                close()
+        return
 
     def reposition_workspace_flyouts(self, event):
-        for panel, _, _ in self.workspace_flyouts():
-            if panel is not None and panel.winfo_manager():
-                self.place_workspace_flyout(panel)
+        return
 
     def place_workspace_flyout(self, panel):
         margin = 8
@@ -955,9 +1197,11 @@ class MusicApp:
         self.close_open_score()
         first_open = self.piano_panel is None
         if first_open:
-            self.piano_flyout = self.create_workspace_flyout("Piano")
+            self.piano_flyout = self.create_workspace_flyout("Compose Music")
             self.piano_panel = PianoPanel(self.piano_flyout, self.begin_live_piano, self.add_live_note,
-                                          self.load_piano_recording, self.save_sheet, play_sound=self.play_piano_sound)
+                                          self.load_piano_recording, self.save_sheet,
+                                          play_sound=self.play_piano_sound,
+                                          on_clean_slate=self.reset_composition)
             self.piano_panel.pack(fill="both", expand=True)
             self.appearance.style_widget(self.piano_flyout)
         if not self.piano_panel.midi_devices_scanned or (
@@ -975,6 +1219,7 @@ class MusicApp:
         self.piano_panel.auto_record = False
         self.piano_panel.cancel_midi_scan()
         self.cancel_entry_animation(self.piano_flyout)
+        self.piano_flyout.pack_forget()
         self.piano_flyout.place_forget()
         self.update_sidebar_selection()
 

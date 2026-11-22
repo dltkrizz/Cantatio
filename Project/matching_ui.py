@@ -88,7 +88,7 @@ class MatchWorkspace(tk.Frame):
         self.device_menu.bind("<<ComboboxSelected>>", self.show_device_status)
         button_style = "Compact.TButton" if embedded else "TButton"
         primary_style = "Compact.Primary.TButton" if embedded else "Primary.TButton"
-        self.refresh_button = ttk.Button(controls, text="Refresh", command=self.refresh_devices, style=button_style)
+        self.refresh_button = ttk.Button(controls, text="Refresh", command=self.refresh_and_reset, style=button_style)
         self.refresh_button.grid(row=2, column=2, padx=6)
         self.sound_button = ttk.Checkbutton(controls, text="Play piano sound", variable=self.play_sound,
                                             command=self.update_sound)
@@ -162,6 +162,12 @@ class MatchWorkspace(tk.Frame):
         self.sync_preview()
         self.device_status.set("Scanning input devices...")
         self._job("devices", input_type=self.input_type.get().lower())
+
+    def refresh_and_reset(self):
+        self.stop(silent=True)
+        self._reset_position()
+        self.status.set("")
+        self.refresh_devices()
 
     def show_device_status(self, event=None):
         self.sync_preview(event)

@@ -233,9 +233,11 @@ class KeyboardPreview:
 
 
 class PianoPanel(ttk.Frame):
-    def __init__(self, parent, on_start, on_note, on_recorded, on_save, *, play_sound=None):
+    def __init__(self, parent, on_start, on_note, on_recorded, on_save, *, play_sound=None,
+                 on_clean_slate=None):
         super().__init__(parent, padding=(10, 6))
         self.on_recorded, self.on_save = on_recorded, on_save
+        self.on_clean_slate = on_clean_slate
         self.on_start, self.on_note = on_start, on_note
         from rhythm_game import PracticeSound
         self.metronome = tk.BooleanVar(self, False)
@@ -288,13 +290,16 @@ class PianoPanel(ttk.Frame):
         self.record_button = ttk.Button(controls, text="Record", command=self.toggle_recording,
                                         style="Compact.TButton")
         self.record_button.pack(side="left")
-        self.save_button = ttk.Button(controls, text="Save MusicXML", state="disabled",
-                                      command=lambda: self.on_save(self.recording_xml), style="Compact.TButton")
-        self.save_button.pack(side="left", padx=5)
+        save_row = ttk.Frame(self)
+        save_row.pack(fill="x", pady=(6, 0))
+        self.save_button = ttk.Button(save_row, text="Save MusicXML", command=self.save_take,
+                                      style="Compact.Primary.TButton")
+        self.save_button.pack(fill="x")
         midi = ttk.Frame(self)
         midi.pack(fill="x", pady=(4, 0))
         ttk.Label(midi, text="MIDI input").pack(side="left")
-        ttk.Button(midi, text="Refresh", command=self.refresh_midi, style="Compact.TButton").pack(side="right")
+        ttk.Button(midi, text="Refresh", command=self.refresh_and_reset,
+                   style="Compact.TButton").pack(side="right")
         self.midi_menu = ttk.Combobox(midi, textvariable=self.midi_device, values=("Off", COMPUTER_KEYBOARD),
                                      state="readonly", width=14, style="Device.TCombobox")
         self.midi_menu.pack(side="left", fill="x", expand=True, padx=5)
@@ -369,6 +374,22 @@ class PianoPanel(ttk.Frame):
 
         Thread(target=scan, daemon=True).start()
         self.midi_scan_job = self.after(15, self.receive_midi_devices, result, auto_connect)
+
+    def refresh_and_reset(self):
+        self.auto_record = False
+        self.stop_metronome()
+        self.release_all()
+        self.recording = False
+        self.recording_xml = None
+        self.notes.clear()
+        self.origin = None
+        for control in self.tempo_controls:
+            control.configure(state="normal")
+        self.record_button.configure(text="Record")
+        self.message.set("Composition cleared. Select an input or start a new take.")
+        if self.on_clean_slate is not None:
+            self.on_clean_slate()
+        self.refresh_midi()
 
     def cancel_midi_scan(self):
         if self.midi_scan_job is not None:
@@ -556,6 +577,7 @@ class PianoPanel(ttk.Frame):
             self.message.set("Enter a tempo between 30 and 240 BPM.")
             return False
         self.take_bpm = bpm
+        self.recording_xml = None
         self.release_all()
         self.recording = True
         self.auto_record = False
@@ -586,6 +608,12 @@ class PianoPanel(ttk.Frame):
         self.save_button.configure(state="normal")
         self.message.set(f"Recorded {len(self.notes)} notes. Press Record to start another take.")
         self.on_recorded(self.recording_xml)
+
+    def save_take(self):
+        if self.recording_xml is None:
+            self.message.set("Record a take before saving.")
+            return
+        self.on_save(self.recording_xml)
 
     def destroy_panel(self, event):
         if event.widget is self:

@@ -24,11 +24,12 @@ QUARTERS_PER_BEAT = {"二分音符一拍": 2, "四分音符一拍": 1, "八分�
 
 class ScoreStrip(tk.Canvas):
     def __init__(self, parent, sheet):
-        super().__init__(parent, background="white", highlightthickness=0, height=145)
+        super().__init__(parent, background="white", highlightthickness=0, height=340)
         self.sheet = sheet
         self.systems = sheet["practice"]["systems"]
         self.starts = [s["start"] for s in self.systems]
-        self.layout = self.page_number = None
+        self.layout = None
+        self.sources = {}
         self.quarter = 0
         self.bind("<Configure>", lambda _: self.show(self.quarter))
 
@@ -37,42 +38,54 @@ class ScoreStrip(tk.Canvas):
         if not self.systems:
             return
         i = max(0, bisect_right(self.starts, quarter) - 1)
-        system = self.systems[i]
         w, h = self.winfo_width(), self.winfo_height()
         if min(w, h) < 8:
             return
         if self.layout != (i, w, h):
-            page = self.sheet["pages"][system["page"]]
-            if self.page_number != system["page"]:
-                with Image.open(BytesIO(page["png"])) as image:
-                    self.source = image.convert("RGB")
-                self.page_number = system["page"]
-            x1, y1, x2, y2 = system["bounds"]
-            left, top = max(0, x1 - 16), max(0, y1 - 24)
-            right, bottom = min(page["width"], x2 + 16), min(page["height"], y2 + 24)
-            sx, sy = self.source.width / page["width"], self.source.height / page["height"]
-            crop = self.source.crop((round(left*sx), round(top*sy), round(right*sx), round(bottom*sy)))
-            scale = min((w-6)/(right-left), (h-6)/(bottom-top), 2.2)
-            size = (max(1, round((right-left)*scale)), max(1, round((bottom-top)*scale)))
-            self.photo = ImageTk.PhotoImage(crop.resize(size, Image.Resampling.LANCZOS), master=self)
+            crops = []
+            for system in self.systems[i:i+2]:
+                page = self.sheet["pages"][system["page"]]
+                if system["page"] not in self.sources:
+                    with Image.open(BytesIO(page["png"])) as image:
+                        self.sources[system["page"]] = image.convert("RGB")
+                source = self.sources[system["page"]]
+                x1, y1, x2, y2 = system["bounds"]
+                left, top = max(0, x1-18), max(0, y1-28)
+                right, bottom = min(page["width"], x2+18), min(page["height"], y2+28)
+                sx, sy = source.width/page["width"], source.height/page["height"]
+                crop = source.crop((round(left*sx), round(top*sy), round(right*sx), round(bottom*sy)))
+                crops.append((system, crop, left, top, right-left, bottom-top))
+            total_h = sum(row[5] for row in crops)
+            widest = max(row[4] for row in crops)
+            scale = min((w-20)/widest, (h-18)/total_h, 2.2)
             self.delete("all")
-            self.create_image(w/2, h/2, image=self.photo)
+            self.photos = []
+            y = (h-total_h*scale)/2
+            for index, (system, crop, left, top, crop_w, crop_h) in enumerate(crops):
+                size = max(1, round(crop_w*scale)), max(1, round(crop_h*scale))
+                photo = ImageTk.PhotoImage(crop.resize(size, Image.Resampling.LANCZOS), master=self)
+                self.photos.append(photo)
+                x = (w-size[0])/2
+                self.create_image(x, y, image=photo, anchor="nw")
+                if index == 0:
+                    self.cursor_layout = (system, left, top, scale, x, y, crop_h)
+                y += size[1]
             self.cursor = self.create_line(0, 0, 0, h, fill="#118878", width=3)
-            self.offset = (w-size[0])/2 - left*scale
-            self.scale = scale
-            points = dict(system["anchors"])
-            end = self.starts[i+1] if i+1 < len(self.starts) else self.sheet["practice"]["end"]
-            points.setdefault(end, x2)
-            self.times = sorted(points)
-            self.xs = [points[q] for q in self.times]
-            self.layout = i, w, h
-        j = max(0, bisect_right(self.times, quarter) - 1)
-        x = self.xs[j]
-        if j+1 < len(self.times):
-            fraction = max(0, (quarter-self.times[j]) / (self.times[j+1]-self.times[j]))
-            x += fraction * (self.xs[j+1]-x)
-        px = self.offset + x*self.scale
-        self.coords(self.cursor, px, 5, px, h-5)
+            self.layout = (i, w, h)
+        system, left, top, scale, offset_x, offset_y, crop_h = self.cursor_layout
+        x1, y1, x2, y2 = system["bounds"]
+        points = dict(system["anchors"])
+        end = self.starts[i+1] if i+1 < len(self.starts) else self.sheet["practice"]["end"]
+        points.setdefault(end, x2)
+        times = sorted(points)
+        j = max(0, bisect_right(times, quarter)-1)
+        x = points[times[j]]
+        if j+1 < len(times):
+            q0, q1 = times[j], times[j+1]
+            x += (points[q1]-x) * max(0, min(1, (quarter-q0)/max(.001, q1-q0)))
+        px = offset_x + (x-left)*scale
+        self.coords(self.cursor, px, offset_y+max(0, y1-top)*scale,
+                    px, min(h, offset_y+min(crop_h, y2-top)*scale))
 
 
 class FallingRoll(tk.Canvas):
@@ -152,13 +165,9 @@ class FallingRoll(tk.Canvas):
                                  fill=GRADE_COLORS[grade], font=(UI_FONT, 10, "bold"), tags="moving")
 
 
-class FallingNotes(tk.Toplevel):
+class FallingNotes(tk.Frame):
     def __init__(self, parent, sheet, play_sound):
-        super().__init__(parent)
-        self.title("Cantatio | Falling notes")
-        self.transient(parent)
-        self.geometry(f"{min(1080, self.winfo_screenwidth()-64)}x{min(720, self.winfo_screenheight()-96)}")
-        self.minsize(660, 470)
+        super().__init__(parent, padx=6, pady=6)
         self.sheet = sheet
         self.play_sound = play_sound
         self.port = self.sound = self.game = self.timer = self.result = None
@@ -210,22 +219,29 @@ class FallingNotes(tk.Toplevel):
         ttk.Label(self, textvariable=self.status, padding=(14, 4)).pack(fill="x")
         self.roll = FallingRoll(self, sheet["practice"]["notes"])
         self.roll.pack(fill="both", expand=True)
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
         self.bind("<Configure>", self.resize_score, add=True)
         self.bind("<Destroy>", self.on_destroy, add=True)
         self.entry.bind("<Return>", lambda _: self.start())
         self.scan()
-        self.grab_set()
         self.entry.focus_set()
         self.entry.selection_range(0, "end")
 
     def resize_score(self, event):
         if event.widget is self:
-            height = max(110, min(285, round(event.height * .27)))
+            height = max(280, min(520, round(event.height * .46)))
             if height != int(self.score.cget("height")):
                 self.score.configure(height=height)
 
     def scan(self):
+        if self.game is not None:
+            self.stop()
+        if self.result is not None:
+            self.result.destroy()
+            self.result = None
+        self.feedback = []
+        self.held = set()
+        self.roll.reset()
+        self.score.show(0)
         try:
             import mido
             ports = mido.get_input_names()
@@ -314,8 +330,9 @@ class FallingNotes(tk.Toplevel):
         self.tick()
 
     def controls(self, running):
-        for widget in (self.entry, self.refresh, self.start_button):
+        for widget in (self.entry, self.start_button):
             widget.configure(state="disabled" if running else "normal")
+        self.refresh.configure(state="normal")
         self.menu.configure(state="disabled" if running else "readonly")
         self.beat_menu.configure(state="disabled" if running else "readonly")
         self.stop_button.configure(state="normal" if running else "disabled")
