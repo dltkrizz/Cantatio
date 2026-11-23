@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
+from canvas_scroll import bind_mousewheel
+from translations import LABELS, LANGUAGES
 
 SETTINGS_PATH = Path(__file__).with_name(".cantatio-settings.json")
 TEXT_SIZES = {"Small": -2, "Medium": 0, "Big": 2}
@@ -29,6 +31,7 @@ class Appearance:
         self.settings_window = None
         self.theme_buttons = {}
         self.text_size_buttons = {}
+        self.language_buttons = {}
         settings = {}
         try:
             settings = json.loads(self.path.read_text(encoding="utf-8"))
@@ -43,6 +46,14 @@ class Appearance:
         size = settings.get("text_size") if isinstance(settings, dict) else None
         self.text_size = tk.StringVar(master=root,
                                       value=size if isinstance(size, str) and size in TEXT_SIZES else "Medium")
+        language = settings.get("language") if isinstance(settings, dict) else None
+        self.language = language if isinstance(language, str) and language in LANGUAGES else "en"
+
+    def translate(self, text):
+        labels = LABELS.get(text)
+        if labels and self.language != "en":
+            return labels[0 if self.language == "zh-TW" else 1]
+        return text
 
     def ui_font(self, size, *modifiers):
         return (UI_FONT, size + 1 + TEXT_SIZES[self.text_size.get()], *modifiers)
@@ -66,16 +77,19 @@ class Appearance:
                             padding=(15, 9), font=self.ui_font(10))
             style.map(key, background=[("disabled", p["button"]), ("active", p["hover"])],
                       foreground=[("disabled", p["muted"])])
-        mode_styles = {
-            "PracticeMode.TButton": ("#dce7ff", "#253d83"),
-            "FallingMode.TButton": ("#d9f4e6", "#1b6044"),
-            "ComposeMode.TButton": ("#ffead0", "#80501c"),
+        mode_colors = {
+            "Light": (("#dce7ff", "#253d83", "#cfddfc"), ("#d9f4e6", "#1b6044", "#cbeedb"),
+                      ("#ffead0", "#80501c", "#ffdfb9")),
+            "Dark": (("#2c3d5e", "#bfdaff", "#374e76"), ("#25473e", "#b6ebd5", "#305a4f"),
+                     ("#513b2c", "#ffdbad", "#654b37")),
+            "Midnight": (("#243760", "#c2d9ff", "#2d4576"), ("#1d403a", "#b4efdc", "#26534b"),
+                         ("#493526", "#ffdbaf", "#5b432e")),
         }
-        for key, (light_bg, light_fg) in mode_styles.items():
-            bg, fg = (light_bg, light_fg) if self.name == "Light" else (p["button"], p["text"])
+        mode_styles = ("PracticeMode.TButton", "FallingMode.TButton", "ComposeMode.TButton")
+        for key, (bg, fg, hover) in zip(mode_styles, mode_colors[self.name]):
             style.configure(key, background=bg, foreground=fg, borderwidth=0,
                             padding=(16, 12), anchor="w", font=self.ui_font(10, "bold"))
-            style.map(key, background=[("active", p["hover"]), ("disabled", bg)],
+            style.map(key, background=[("disabled", bg), ("active", hover)],
                       foreground=[("disabled", fg)])
         style.configure("Primary.TButton", background=p["accent"], foreground=p["accent_text"],
                         borderwidth=0, padding=(19, 9), font=self.ui_font(10, "bold"))
@@ -146,6 +160,7 @@ class Appearance:
         self.root.option_add("*TCombobox*Listbox.foreground", p["text"])
         self.update_theme_cards()
         self.update_text_size_cards()
+        self.update_language_cards()
         self._paint(self.root)
         for callback in list(self.listeners):
             callback(p)
@@ -153,7 +168,8 @@ class Appearance:
         if persist:
             # Replace atomically so a partial write cannot corrupt preferences.
             temporary = self.path.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"theme": self.name, "text_size": self.text_size.get()},
+            temporary.write_text(json.dumps({"theme": self.name, "text_size": self.text_size.get(),
+                                             "language": self.language},
                                             indent=2), encoding="utf-8")
             temporary.replace(self.path)
 
@@ -162,6 +178,17 @@ class Appearance:
 
     def _paint(self, widget):
         p = self.palette
+        options = widget.keys()
+        if "text" in options and ("textvariable" not in options or not widget.cget("textvariable")):
+            current = str(widget.cget("text"))
+            original, rendered = getattr(widget, "_appearance_text", (current, current))
+            if current != rendered:
+                original = current
+            translated = self.translate(original)
+            if original in LABELS:
+                widget._appearance_text = (original, translated)
+                if current != translated:
+                    widget.configure(text=translated)
         if "font" in widget.keys():
             if not hasattr(widget, "_appearance_font"):
                 parts = self.root.tk.splitlist(str(widget.cget("font")))
@@ -261,11 +288,43 @@ class Appearance:
                 button._preview_theme = self.name
             button.configure(image=button._size_preview, text=size)
 
+    def update_language_cards(self):
+        for code, card in self.language_buttons.items():
+            if card.winfo_exists():
+                card._cantatio_base_button_style = (
+                    "Selected.Theme.TButton" if code == self.language else "Theme.TButton"
+                )
+
     def build_settings(self, parent, on_done=None):
+        from theme_icons import language_flag
+
         window = tk.Frame(parent, bg="white")
         self.settings_window = window
-        body = tk.Frame(window, bg="white", padx=30, pady=16)
-        body.pack(fill="both", expand=True)
+        footer = ttk.Frame(window, padding=(30, 4, 30, 12))
+        footer.pack(side="bottom", fill="x")
+        ttk.Button(footer, text="Done", style="Primary.TButton",
+                   command=on_done or window.destroy).pack(side="right")
+        scrollbar = ttk.Scrollbar(window, style="Workspace.Vertical.TScrollbar")
+        scrollbar.pack(side="right", fill="y")
+        canvas = tk.Canvas(window, bg="white", highlightthickness=0, yscrollincrement=16)
+        canvas.pack(fill="both", expand=True)
+        scrollbar.configure(command=canvas.yview)
+        body = tk.Frame(canvas, bg="white", padx=30, pady=16)
+        body.place(x=0, y=0, relwidth=1)
+
+        def move_body(first, last):
+            scrollbar.set(first, last)
+            body.place_configure(y=-round(canvas.canvasy(0)))
+
+        def update_scroll_region(event):
+            region = (0, 0, canvas.winfo_width(), body.winfo_reqheight())
+            if canvas.cget("scrollregion") != " ".join(map(str, region)):
+                canvas.configure(scrollregion=region)
+
+        canvas.configure(yscrollcommand=move_body)
+        canvas.bind("<Configure>", update_scroll_region)
+        body.bind("<Configure>", update_scroll_region)
+        bind_mousewheel(canvas)
         tk.Label(body, text="Appearance", bg="white", fg="#17243a", font=(UI_FONT, 21, "bold")).pack(anchor="w", pady=(0, 12))
         feedback = tk.Label(body, bg="white", fg="#718096", wraplength=460, justify="left")
 
@@ -274,8 +333,9 @@ class Appearance:
                 self.apply(name, persist=True)
                 feedback.pack_forget()
             except OSError:
-                feedback.configure(text="Settings could not be saved to disk.")
-                feedback.pack(anchor="w", before=done)
+                feedback.configure(text=self.translate("Settings could not be saved to disk."))
+                feedback.pack(anchor="w", pady=(6, 0))
+                canvas.yview_moveto(1)
 
         def choose(name):
             if name != self.name:
@@ -305,10 +365,35 @@ class Appearance:
                                 command=lambda value=size: choose_size(value))
             button.grid(row=0, column=column, sticky="nsew", padx=(0, 10) if column < 2 else 0)
             self.text_size_buttons[size] = button
-        done = ttk.Button(body, text="Done", style="Primary.TButton", command=on_done or window.destroy)
-        done.pack(anchor="e", pady=(12, 0))
+        tk.Label(body, text="Language", bg="white", fg="#17243a",
+                 font=(UI_FONT, 21, "bold")).pack(anchor="w", pady=(12, 12))
+        languages = ttk.Frame(body)
+        languages.pack(fill="x")
+        self.language_buttons = {}
+
+        def choose_language(code):
+            if code != self.language:
+                self.language = code
+                apply_setting()
+
+        for column, (code, name) in enumerate(LANGUAGES.items()):
+            languages.columnconfigure(column, weight=1, uniform="language-cards")
+            image = language_flag(self.root, code)
+            card = ttk.Button(languages, text=name, image=image, compound="top", style="Theme.TButton",
+                              command=lambda value=code: choose_language(value))
+            card.flag_image = image
+            card.grid(row=0, column=column, sticky="nsew", padx=(0, 10) if column < 2 else 0)
+            self.language_buttons[code] = card
+
+        def route_wheel(widget):
+            widget.bindtags((*widget.bindtags(), str(canvas)))
+            for child in widget.winfo_children():
+                route_wheel(child)
+
+        route_wheel(body)
         self.update_theme_cards()
         self.update_text_size_cards()
+        self.update_language_cards()
         self.style_widget(window)
         return window
 

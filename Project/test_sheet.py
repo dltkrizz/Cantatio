@@ -39,6 +39,56 @@ class SheetTests(unittest.TestCase):
         app.canvas.event_generate("<MouseWheel>", delta=120)
         self.assertAlmostEqual(app.canvas.yview()[0], before, places=2)
 
+    def test_falling_notes_choices_follow_language(self):
+        from falling_notes import FallingNotes
+
+        app = MusicApp(self.root)
+        with patch("mido.get_input_names", return_value=[]):
+            panel = FallingNotes(app.workspace, self.sheet, app.play_piano_sound)
+        down, entry, up = panel.tempo_controls
+        panel.bpm.set("120")
+        up.invoke()
+        self.assertEqual(panel.bpm.get(), "125")
+        down.invoke()
+        self.assertEqual(panel.bpm.get(), "120")
+        panel.controls(True)
+        self.assertTrue(up.instate(["disabled"]))
+        self.assertEqual(entry.cget("state"), "disabled")
+        self.assertTrue(panel.tolerance_menu.instate(["disabled"]))
+        panel.controls(False)
+        self.assertEqual(panel.tolerance_menu.get(), "140 ms")
+        panel.tolerance_menu.current(panel.tolerance_menu.cget("values").index("220 ms"))
+        panel.tolerance_menu.event_generate("<<ComboboxSelected>>")
+        with patch("falling_notes.PracticeSound") as sound:
+            sound.return_value.rate = 44100
+            panel.start()
+            self.assertEqual(panel.game.good_window, .220)
+            panel.stop()
+        for code, beat, device, volume in (
+            ("zh-TW", "四分音符一拍", "無 MIDI 輸入", "背景音量"),
+            ("id", "Not seperempat", "Tanpa input MIDI", "Volume pengiring"),
+            ("en", "Quarter note", "No MIDI input", "Backing volume"),
+        ):
+            app.appearance.language = code
+            app.appearance.apply()
+            self.assertEqual(panel.beat_menu.get(), beat)
+            self.assertEqual(panel.menu.get(), device)
+            labels = {child.cget("text") for row in panel.winfo_children()
+                      for child in row.winfo_children() if child.winfo_class() == "TLabel"}
+            self.assertIn(volume, labels)
+
+    def test_falling_notes_tolerance_applies_to_both_early_and_late_notes(self):
+        from rhythm_game import Performance
+
+        notes = [(1, 1, 60)]
+        for offset in (-.18, .18):
+            normal = Performance(notes, 3, 60)
+            relaxed = Performance(notes, 3, 60, tolerance_ms=220)
+            self.assertEqual(normal.press(60, 1 + offset)[-1], (60, "Miss"))
+            self.assertEqual(relaxed.press(60, 1 + offset)[-1], (60, "Good"))
+        self.assertEqual(Performance(notes, 3, 60, tolerance_ms=220).press(60, 1.03)[-1],
+                         (60, "Perfect"))
+
     def test_long_score_adds_systems_and_keeps_every_note(self):
         app = MusicApp(self.root)
         sheet = deepcopy(self.sheet)

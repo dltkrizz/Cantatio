@@ -13,7 +13,7 @@ from score_recognition import SCAN_SUFFIXES
 from sheet_music import draw_page_shadow, draw_sheet, live_note_image, prepare_sheet_images, score_display_width
 from measure_hover import get_measure_hover
 from logo_font import logo_font
-from ui_components import LoadingOverlay, ImportErrorBanner, configure_theme
+from ui_components import LoadingOverlay, ImportErrorBanner, configure_theme, localized_label
 from theme_icons import sidebar_icon
 from window_chrome import WindowChrome
 
@@ -75,7 +75,7 @@ class MusicApp:
         self.pending_import = None
         self.entry_animations = {}
         self.sidebar_icon_updates = {}
-        self.information_window = None
+        self.information_panel = None
         self.falling_panel = None
 
         self.chrome = WindowChrome(self.root)
@@ -109,6 +109,17 @@ class MusicApp:
                          font=logo_font(self.root, -44), padx=12, pady=0,
                          borderwidth=0, highlightthickness=0)
         title.pack(side="left", fill="y")
+
+        def apply_title_colors(palette):
+            light = self.appearance.name == "Light"
+            background = palette["surface" if light else "header"]
+            bar.configure(bg=background)
+            title.configure(bg=background, fg=palette["text"] if light else "#ffffff")
+            for child in bar.winfo_children():
+                if isinstance(child, ttk.Button):
+                    self.appearance.style_widget(child)
+
+        self.appearance.subscribe(title, apply_title_colors)
         self.chrome.make_draggable(bar)
         self.chrome.make_draggable(title)
         self.close_title_button = self.create_title_button(bar, "×", self.root.destroy, close=True)
@@ -121,14 +132,24 @@ class MusicApp:
         self.root.bind("<Escape>", self.escape_loading, add=True)
         self.root.bind("<F11>", self.toggle_fullscreen)
         bar.bind("<Configure>", self.fit_title_controls, add=True)
-        ttk.Button(bar, text="Information", command=self.show_information).pack(side="right", padx=8)
-        ttk.Button(bar, text="Settings", command=self.open_settings).pack(side="right", padx=4)
-        ttk.Button(bar, text="Navigation", command=self.show_library).pack(side="right", padx=4)
+        self.information_button = ttk.Button(bar, text="Information", style="Compact.TButton",
+                                             command=self.show_information)
+        self.information_button.pack(side="right", padx=8)
+        self.information_button.bind("<Configure>", self.place_information, add=True)
+        self.root.bind("<Configure>", self.place_information, add=True)
+        ttk.Button(bar, text="Settings", style="Compact.TButton",
+                   command=self.open_settings).pack(side="right", padx=4)
+        ttk.Button(bar, text="Navigation", style="Compact.TButton",
+                   command=self.show_library).pack(side="right", padx=4)
 
     def create_library_home(self, body):
         self.library_file = Path.home() / ".cantatio-library.json"
+        self.library_metadata = None
         try:
             saved = json.loads(self.library_file.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                self.library_metadata = saved
+                saved = saved.get("files", [])
             self.recent_files = [str(Path(p)) for p in saved
                                  if isinstance(p, str) and not self.is_temporary_composition(p)]
         except (OSError, ValueError, TypeError):
@@ -153,8 +174,7 @@ class MusicApp:
         self.recent_list = tk.Frame(left, bg="white")
         self.recent_list.pack(fill="both", expand=True)
         self.library_status = tk.StringVar(value="")
-        tk.Label(left, textvariable=self.library_status, bg="white", fg=self.COLORS["muted"],
-                 wraplength=420, justify="left").pack(anchor="w", pady=(8, 0))
+        localized_label(left, self.library_status, wraplength=420, justify="left").pack(anchor="w", pady=(8, 0))
 
         right = tk.Frame(self.home, bg=self.COLORS["workspace"], padx=32, pady=28)
         right.grid(row=0, column=1, sticky="nsew")
@@ -171,6 +191,7 @@ class MusicApp:
         self.home_compose = ttk.Button(right, text="Compose Music", style="ComposeMode.TButton",
                                        command=self.start_compose)
         self.home_compose.pack(fill="x", pady=5)
+        self.appearance.style_widget(self.home)
         self.refresh_recent_files()
 
     @staticmethod
@@ -178,23 +199,39 @@ class MusicApp:
         return any(parent.name.startswith("cantatio-piano-") for parent in Path(path).parents)
 
     def persist_recent_files(self):
+        temporary = None
         try:
-            self.library_file.write_text(json.dumps(self.recent_files, indent=2), encoding="utf-8")
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.library_file.parent,
+                                    delete=False) as output:
+                temporary = Path(output.name)
+                data = (self.recent_files if self.library_metadata is None
+                        else {**self.library_metadata, "files": self.recent_files})
+                json.dump(data, output, ensure_ascii=False, indent=2)
+            temporary.replace(self.library_file)
+            temporary = None
+            return True
         except OSError:
-            pass
+            self.library_status.set("Could not save changes to your library.")
+            return False
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     def refresh_recent_files(self):
         for child in self.recent_list.winfo_children():
             child.destroy()
-        self.recent_files = [p for p in self.recent_files
-                             if Path(p).is_file() and not self.is_temporary_composition(p)][:20]
-        self.persist_recent_files()
+        self.recent_files = list(dict.fromkeys(
+            p for p in self.recent_files if Path(p).is_file() and not self.is_temporary_composition(p)
+        ))[:20]
+        self.recent_list.pack_configure(expand=bool(self.recent_files),
+                                        fill="both" if self.recent_files else "x")
         if not self.recent_files:
             tk.Label(self.recent_list, text="Your opened scores will appear here.", bg="white",
                      fg=self.COLORS["muted"]).pack(anchor="w")
         for path in self.recent_files:
             ttk.Button(self.recent_list, text=Path(path).name,
                        command=lambda p=path: self.load_from_library(p)).pack(fill="x", pady=2)
+        self.appearance.style_widget(self.recent_list)
         self.home_practice.configure(state="normal" if self.sheet else "disabled")
         practice = (self.sheet or {}).get("practice", {})
         ready = bool(practice.get("notes") and practice.get("systems"))
@@ -239,29 +276,37 @@ class MusicApp:
         self.refresh_recent_files()
 
     def show_information(self):
-        if self.information_window is not None and self.information_window.winfo_exists():
-            self.information_window.destroy()
-            self.information_window = None
+        if self.information_panel is not None:
+            self.close_information()
             return
-        window = tk.Toplevel(self.root)
-        self.information_window = window
-        window.title("Cantatio | Information")
-        window.transient(self.root)
-        window.geometry("560x520")
-        outer = ttk.Frame(window, padding=18)
-        outer.pack(fill="both", expand=True)
+        outer = self.information_panel = ttk.Frame(self.root, padding=18, style="Flyout.TFrame")
         ttk.Label(outer, text="How to use Cantatio", font=(UI_FONT, 18, "bold")).pack(anchor="w", pady=(0, 10))
+        ttk.Button(outer, text="Close", command=self.close_information).pack(side="bottom", anchor="e", pady=(10, 0))
         scroller = ttk.Frame(outer)
         scroller.pack(fill="both", expand=True)
         canvas = tk.Canvas(scroller, highlightthickness=0)
-        scroll = ttk.Scrollbar(scroller, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=scroll.set)
+        scroll = ttk.Scrollbar(scroller, orient="vertical", command=canvas.yview,
+                               style="Workspace.Vertical.TScrollbar")
         scroll.pack(side="right", fill="y")
         canvas.pack(side="left", fill="both", expand=True)
         body = tk.Frame(canvas, padx=8, pady=4)
-        item = canvas.create_window((0, 0), window=body, anchor="nw")
-        body.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(item, width=e.width))
+        body.place(x=0, y=0, relwidth=1)
+
+        def sync_scroll(first, last):
+            scroll.set(first, last)
+            y = -round(canvas.canvasy(0))
+            if int(body.place_info()["y"]) != y:
+                body.place_configure(y=y)
+
+        def resize_content(event):
+            region = (0, 0, canvas.winfo_width(), body.winfo_reqheight())
+            if canvas.cget("scrollregion") != " ".join(map(str, region)):
+                canvas.configure(scrollregion=region)
+
+        canvas.configure(yscrollcommand=sync_scroll)
+        canvas.bind("<Configure>", resize_content)
+        body.bind("<Configure>", resize_content)
+        bind_mousewheel(canvas)
         cards = []
         for title, detail in (
             ("Library", "Open MusicXML, MIDI, PDF, or score images. Reopen a file from Recently opened."),
@@ -278,23 +323,40 @@ class MusicApp:
             detail_label.pack(anchor="w", pady=(2, 0))
             cards.append((card, head, detail_label))
         def theme_info(p):
-            window.configure(bg=p["workspace"])
             canvas.configure(bg=p["workspace"])
             body.configure(bg=p["workspace"])
             for card, head, detail in cards:
                 card.configure(bg=p["surface"])
                 head.configure(bg=p["surface"], fg=p["text"])
                 detail.configure(bg=p["surface"], fg=p["muted"])
-        self.appearance.subscribe(window, theme_info)
+        self.appearance.style_widget(outer)
+        self.appearance.subscribe(outer, theme_info)
         theme_info(self.appearance.palette)
         def bind_wheel(widget):
-            widget.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"), add=True)
+            widget.bindtags((*widget.bindtags(), str(canvas)))
             for child in widget.winfo_children():
                 bind_wheel(child)
         bind_wheel(body)
-        ttk.Button(outer, text="Close", command=window.destroy).pack(anchor="e", pady=(10, 0))
-        window.bind("<Destroy>", lambda e: setattr(self, "information_window", None)
-                    if e.widget is window else None, add=True)
+        self.place_information()
+        outer.lift()
+
+    def place_information(self, event=None):
+        if self.information_panel is None or (event is not None and event.widget not in
+                                               (self.root, self.information_button)):
+            return
+        button = self.information_button
+        margin = 8
+        top = button.winfo_rooty() - self.root.winfo_rooty() + button.winfo_height() + margin
+        right = button.winfo_rootx() - self.root.winfo_rootx() + button.winfo_width()
+        width = min(560, self.root.winfo_width() - 2 * margin)
+        left = max(margin, min(right - width, self.root.winfo_width() - width - margin))
+        height = min(520, self.root.winfo_height() - top - margin)
+        self.information_panel.place(x=left, y=top, width=max(1, width), height=max(1, height))
+
+    def close_information(self):
+        if self.information_panel is not None:
+            self.information_panel.destroy()
+            self.information_panel = None
 
     def enter_editor(self):
         self.home.pack_forget()
@@ -336,10 +398,11 @@ class MusicApp:
         hovered = False
 
         def apply_colors(palette):
+            light = self.appearance.name == "Light"
             hover_bg = "#c42b1c" if close else palette["hover"]
             hover_fg = "#ffffff" if close else palette["text"]
-            button.configure(background=hover_bg if hovered else palette["header"],
-                             foreground=hover_fg if hovered else "#c7cedd",
+            button.configure(background=hover_bg if hovered else palette["surface" if light else "header"],
+                             foreground=hover_fg if hovered else (palette["text"] if light else "#c7cedd"),
                              activebackground=hover_bg, activeforeground=hover_fg)
 
         def set_hover(value):
@@ -903,6 +966,9 @@ class MusicApp:
         if self.loading_overlay.active:
             self.cancel_loading()
             return "break"
+        if self.information_panel is not None:
+            self.close_information()
+            return "break"
         if self.match_panel is not None and self.match_panel.winfo_manager():
             self.close_match_panel()
             return "break"
@@ -1173,7 +1239,13 @@ class MusicApp:
         )
 
     def dismiss_workspace_flyouts(self, event):
-        return
+        if self.information_panel is not None:
+            target = event.widget
+            while target is not None:
+                if target in (self.information_panel, self.information_button):
+                    return
+                target = target.master
+            self.close_information()
 
     def reposition_workspace_flyouts(self, event):
         return

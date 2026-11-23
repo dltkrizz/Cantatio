@@ -13,8 +13,86 @@ def configure_theme(root):
     return appearance
 
 
+class TempoStepper(ttk.Frame):
+    def __init__(self, parent, variable, on_step):
+        from appearance import get_appearance
+        super().__init__(parent)
+        ttk.Label(self, text="Tempo").pack(side="left", padx=(0, 6))
+        tempo_group = ttk.Frame(self, style="Tempo.TFrame", padding=(2, 1))
+        tempo_group.pack(side="left")
+        down = ttk.Button(tempo_group, text="−", width=2, style="TempoStep.TButton",
+                          command=lambda: on_step(-5))
+        down.pack(side="left")
+        self.entry = tk.Entry(tempo_group, width=3, justify="center", relief="flat", borderwidth=0,
+                              highlightthickness=0, font=(UI_FONT, 11, "bold"), textvariable=variable)
+        self.entry.pack(side="left")
+        appearance = get_appearance(self)
+
+        def theme_tempo(palette):
+            self.entry.configure(background=palette["button"], foreground=palette["text"],
+                                 insertbackground=palette["text"], disabledbackground=palette["button"],
+                                 disabledforeground=palette["muted"], selectbackground=palette["hover"],
+                                 selectforeground=palette["text"])
+
+        appearance.subscribe(self.entry, theme_tempo)
+        theme_tempo(appearance.palette)
+        ttk.Label(tempo_group, text="BPM", style="TempoUnit.TLabel").pack(side="left", padx=(2, 4))
+        up = ttk.Button(tempo_group, text="+", width=2, style="TempoStep.TButton",
+                        command=lambda: on_step(5))
+        up.pack(side="left")
+        self.controls = (down, self.entry, up)
+
+class LocalizedChoices(ttk.Combobox):
+    """Translate displayed choices while keeping the selected device or value stable."""
+
+    def __init__(self, parent, variable, values=(), **options):
+        from appearance import get_appearance
+        self.appearance = get_appearance(parent)
+        self.variable = variable
+        self.choices = tuple(values)
+        super().__init__(parent, **options)
+        trace = variable.trace_add("write", self.refresh_translation)
+        self.bind("<Destroy>", lambda _: variable.trace_remove("write", trace), add=True)
+        self.bind("<<ComboboxSelected>>", self.select_value, add=True)
+        self.appearance.subscribe(self, self.refresh_translation)
+        self.refresh_translation()
+
+    def set_choices(self, choices):
+        self.choices = tuple(choices)
+        self.refresh_translation()
+
+    def refresh_translation(self, *_):
+        selected = self.variable.get()
+        self.configure(values=tuple(map(self.appearance.translate, self.choices)))
+        if selected in self.choices:
+            self.current(self.choices.index(selected))
+        else:
+            self.set(self.appearance.translate(selected))
+
+    def select_value(self, event):
+        index = self.current()
+        if index >= 0:
+            self.variable.set(self.choices[index])
+
+
+def localized_label(parent, source, **options):
+    from appearance import get_appearance
+    appearance = get_appearance(parent)
+    display = tk.StringVar(master=parent)
+    label = ttk.Label(parent, textvariable=display, **options)
+
+    def refresh(*_):
+        display.set(appearance.translate(source.get()))
+
+    trace = source.trace_add("write", refresh)
+    label.bind("<Destroy>", lambda _: source.trace_remove("write", trace), add=True)
+    appearance.subscribe(label, refresh)
+    refresh()
+    return label
+
+
 def pack_status_label(parent, variable, wraplength):
-    label = ttk.Label(parent, textvariable=variable, wraplength=wraplength)
+    label = localized_label(parent, variable, wraplength=wraplength)
 
     def update(*_):
         if variable.get():
@@ -23,7 +101,7 @@ def pack_status_label(parent, variable, wraplength):
             label.pack_forget()
 
     trace = variable.trace_add("write", update)
-    label.bind("<Destroy>", lambda _: variable.trace_remove("write", trace))
+    label.bind("<Destroy>", lambda _: variable.trace_remove("write", trace), add=True)
     update()
 
 

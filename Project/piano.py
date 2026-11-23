@@ -7,9 +7,7 @@ import tkinter as tk
 from tkinter import ttk
 import xml.etree.ElementTree as ET
 
-from ui_components import pack_status_label
-from ui_fonts import UI_FONT
-from appearance import get_appearance
+from ui_components import LocalizedChoices, TempoStepper, pack_status_label
 from keyboard_midi import COMPUTER_KEYBOARD, KEYS, KEY_HINT, SHORTCUT_MASK, ComputerKeyboard
 from midi_follow import pitch_name
 
@@ -263,30 +261,10 @@ class PianoPanel(ttk.Frame):
         self.midi_status = tk.StringVar()
         controls = ttk.Frame(self)
         controls.pack(fill="x")
-        ttk.Label(controls, text="Tempo").pack(side="left", padx=(0, 6))
-        tempo_group = ttk.Frame(controls, style="Tempo.TFrame", padding=(2, 1))
-        tempo_group.pack(side="left", padx=(0, 10))
-        down = ttk.Button(tempo_group, text="−", width=2, style="TempoStep.TButton",
-                          command=lambda: self.adjust_tempo(-5))
-        down.pack(side="left")
-        self.tempo = tk.Entry(tempo_group, width=3, justify="center", relief="flat", borderwidth=0,
-                              highlightthickness=0, font=(UI_FONT, 11, "bold"), textvariable=self.bpm)
-        self.tempo.pack(side="left")
-        appearance = get_appearance(self)
-
-        def theme_tempo(palette):
-            self.tempo.configure(background=palette["button"], foreground=palette["text"],
-                                 insertbackground=palette["text"], disabledbackground=palette["button"],
-                                 disabledforeground=palette["muted"], selectbackground=palette["hover"],
-                                 selectforeground=palette["text"])
-
-        appearance.subscribe(self.tempo, theme_tempo)
-        theme_tempo(appearance.palette)
-        ttk.Label(tempo_group, text="BPM", style="TempoUnit.TLabel").pack(side="left", padx=(2, 4))
-        up = ttk.Button(tempo_group, text="+", width=2, style="TempoStep.TButton",
-                        command=lambda: self.adjust_tempo(5))
-        up.pack(side="left")
-        self.tempo_controls = (down, self.tempo, up)
+        tempo = TempoStepper(controls, self.bpm, self.adjust_tempo)
+        tempo.pack(side="left", padx=(0, 10))
+        self.tempo = tempo.entry
+        self.tempo_controls = tempo.controls
         self.record_button = ttk.Button(controls, text="Record", command=self.toggle_recording,
                                         style="Compact.TButton")
         self.record_button.pack(side="left")
@@ -300,17 +278,17 @@ class PianoPanel(ttk.Frame):
         ttk.Label(midi, text="MIDI input").pack(side="left")
         ttk.Button(midi, text="Refresh", command=self.refresh_and_reset,
                    style="Compact.TButton").pack(side="right")
-        self.midi_menu = ttk.Combobox(midi, textvariable=self.midi_device, values=("Off", COMPUTER_KEYBOARD),
+        self.midi_menu = LocalizedChoices(midi, self.midi_device, values=("Off", COMPUTER_KEYBOARD),
                                      state="readonly", width=14, style="Device.TCombobox")
         self.midi_menu.pack(side="left", fill="x", expand=True, padx=5)
-        self.midi_menu.bind("<<ComboboxSelected>>", self.connect_midi)
+        self.midi_menu.bind("<<ComboboxSelected>>", self.connect_midi, add=True)
         ttk.Checkbutton(self, text="Play piano sound", variable=self.play_sound,
                         command=self.update_sound).pack(anchor="w")
         mixer = ttk.Frame(self)
         mixer.pack(fill="x")
-        ttk.Checkbutton(mixer, text="開啟節拍器", variable=self.metronome,
+        ttk.Checkbutton(mixer, text="Enable metronome", variable=self.metronome,
                         command=self.update_metronome).pack(side="left")
-        ttk.Label(mixer, text="節拍器音量").pack(side="left", padx=(8, 4))
+        ttk.Label(mixer, text="Metronome volume").pack(side="left", padx=(8, 4))
         ttk.Scale(mixer, from_=0, to=1, variable=self.metronome_volume, length=105,
                   command=self.set_metronome_volume).pack(side="left")
         self.bpm.trace_add("write", self.update_metronome)
@@ -405,7 +383,7 @@ class PianoPanel(ttk.Frame):
         self.midi_scan_job = None
         self.midi_devices_scanned = True
         choices = ("Off", COMPUTER_KEYBOARD, *ports)
-        self.midi_menu.configure(values=choices)
+        self.midi_menu.set_choices(choices)
         if self.midi_device.get() not in choices:
             self.close_midi()
         if self.midi_device.get() == COMPUTER_KEYBOARD:

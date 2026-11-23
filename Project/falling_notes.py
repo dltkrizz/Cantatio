@@ -14,12 +14,14 @@ from keyboard_midi import COMPUTER_KEYBOARD, KEY_HINT, ComputerKeyboard
 from piano import KeyboardPreview
 from rhythm_game import Performance, PracticeSound, ScoreGuide
 from ui_fonts import UI_FONT
+from ui_components import LocalizedChoices, TempoStepper, localized_label
+from appearance import get_appearance
 
 INK = "#121a2b"
 LOW, HIGH = "#b095ff", "#51d5c5"
 GRADE_COLORS = {"Perfect": "#62ead2", "Good": "#ffd075", "Miss": "#ff859a"}
 BLACK = {1, 3, 6, 8, 10}
-QUARTERS_PER_BEAT = {"二分音符一拍": 2, "四分音符一拍": 1, "八分音符一拍": .5}
+QUARTERS_PER_BEAT = {"Half note": 2, "Quarter note": 1, "Eighth note": .5}
 
 
 class ScoreStrip(tk.Canvas):
@@ -94,13 +96,13 @@ class FallingRoll(tk.Canvas):
         low = min(21, min(p for _, _, p in notes))
         high = max(108, max(p for _, _, p in notes))
         self.pitches = range(low - int(low % 12 in BLACK), high + int(high % 12 in BLACK) + 1)
-        self.keys = {}
+        self.piano_keys = {}
         self.active = set()
         self.bind("<Configure>", lambda _: self.layout_keys())
 
     def layout_keys(self):
         self.delete("all")
-        self.keys.clear()
+        self.piano_keys.clear()
         w, h = self.winfo_width(), self.winfo_height()
         self.line = h - min(88, max(40, h * .20))
         width = w / sum(p % 12 not in BLACK for p in self.pitches)
@@ -113,7 +115,7 @@ class FallingRoll(tk.Canvas):
             color = "#29344a" if dark else "#f1f3f6"
             key = self.create_rectangle(left, self.line, right, bottom, fill=color,
                                         outline=INK, tags="black" if dark else "white")
-            self.keys[p] = (left, right, key, color)
+            self.piano_keys[p] = (left, right, key, color)
             if not dark:
                 if p % 12 == 0:
                     self.create_line(left, 0, left, self.line, fill="#34405a")
@@ -129,17 +131,17 @@ class FallingRoll(tk.Canvas):
         self.visible = []
         self.delete("moving")
         for p in self.active:
-            self.itemconfigure(self.keys[p][2], fill=self.keys[p][3])
+            self.itemconfigure(self.piano_keys[p][2], fill=self.piano_keys[p][3])
         self.active.clear()
 
     def show(self, game, now, held, feedback):
-        if not self.keys:
+        if not self.piano_keys:
             return
         for p in self.active ^ held:
-            if p in self.keys:
-                _, _, key, base = self.keys[p]
+            if p in self.piano_keys:
+                _, _, key, base = self.piano_keys[p]
                 self.itemconfigure(key, fill=(HIGH if p >= 60 else LOW) if p in held else base)
-        self.active = self.keys.keys() & held
+        self.active = self.piano_keys.keys() & held
         self.delete("moving")
         look = 4 * game.seconds_per_quarter
         while self.next_note < len(game.notes) and game.starts[self.next_note] <= now + look:
@@ -148,7 +150,7 @@ class FallingRoll(tk.Canvas):
         self.visible = [i for i in self.visible if game.notes[i][1] >= now]
         for i in self.visible:
             start, end, p = game.notes[i]
-            left, right, _, _ = self.keys[p]
+            left, right, _, _ = self.piano_keys[p]
             bottom = min(self.line-2, self.line*(1-(start-now)/look))
             if bottom <= 0:
                 continue
@@ -158,8 +160,8 @@ class FallingRoll(tk.Canvas):
             self.create_rectangle(center-self.bar_width/2, top, center+self.bar_width/2, bottom,
                                   fill=color, outline="", tags="moving")
         for index, (at, p, grade) in enumerate(feedback):
-            if p in self.keys:
-                a, b = self.keys[p][:2]
+            if p in self.piano_keys:
+                a, b = self.piano_keys[p][:2]
                 x = min(max(32, (a+b)/2), self.winfo_width()-32)
                 self.create_text(x, self.line-16-(now-at)*30-(index%3)*15, text=grade,
                                  fill=GRADE_COLORS[grade], font=(UI_FONT, 10, "bold"), tags="moving")
@@ -172,7 +174,8 @@ class FallingNotes(tk.Frame):
         self.play_sound = play_sound
         self.port = self.sound = self.game = self.timer = self.result = None
         self.bpm = tk.StringVar(self, str(round(sheet["tempos"][0][1])))
-        self.beat_unit = tk.StringVar(self, "四分音符一拍")
+        self.beat_unit = tk.StringVar(self, "Quarter note")
+        self.tolerance = tk.StringVar(self, f"{Performance.default_tolerance_ms} ms")
         self.device = tk.StringVar(self)
         self.volume = tk.DoubleVar(self, .45)
         self.background = tk.BooleanVar(self, False)
@@ -188,18 +191,19 @@ class FallingNotes(tk.Frame):
         ttk.Label(toolbar, text=sheet["title"], font=(UI_FONT, 15, "bold")).pack(side="left", fill="x", expand=True)
         controls = ttk.Frame(self, padding=(14, 3))
         controls.pack(fill="x")
-        ttk.Label(controls, text="BPM").pack(side="left")
-        self.entry = ttk.Entry(controls, textvariable=self.bpm, width=6)
-        self.entry.pack(side="left", padx=(5, 14))
-        self.beat_menu = ttk.Combobox(controls, textvariable=self.beat_unit,
+        tempo = TempoStepper(controls, self.bpm, self.adjust_tempo)
+        tempo.pack(side="left", padx=(0, 10))
+        self.entry = tempo.entry
+        self.tempo_controls = tempo.controls
+        self.beat_menu = LocalizedChoices(controls, self.beat_unit,
                                       values=tuple(QUARTERS_PER_BEAT), state="readonly", width=12)
         self.beat_menu.pack(side="left", padx=(0, 14))
         ttk.Label(controls, text="MIDI input").pack(side="left")
-        self.menu = ttk.Combobox(controls, textvariable=self.device, state="readonly", width=24)
-        self.menu.pack(side="left", padx=5)
-        self.menu.bind("<<ComboboxSelected>>", self.show_input_hint)
-        self.refresh = ttk.Button(controls, text="Refresh", command=self.scan)
-        self.refresh.pack(side="left")
+        self.menu = LocalizedChoices(controls, self.device, state="readonly", width=11)
+        self.menu.bind("<<ComboboxSelected>>", self.show_input_hint, add=True)
+        self.refresh = ttk.Button(controls, text="Refresh", style="Compact.TButton", command=self.scan)
+        self.refresh.pack(side="right")
+        self.menu.pack(side="left", fill="x", expand=True, padx=5)
         mixer = ttk.Frame(self, padding=(14, 4))
         mixer.pack(fill="x")
         ttk.Label(mixer, text="Metronome volume").pack(side="left")
@@ -209,20 +213,29 @@ class FallingNotes(tk.Frame):
                         command=self.toggle_piano).pack(side="left", padx=8)
         guide_controls = ttk.Frame(self, padding=(14, 2))
         guide_controls.pack(fill="x")
-        ttk.Checkbutton(guide_controls, text="開啟背景音", variable=self.background,
+        ttk.Checkbutton(guide_controls, text="Enable backing track", variable=self.background,
                         command=self.toggle_background).pack(side="left", padx=8)
-        ttk.Label(guide_controls, text="背景音量").pack(side="left")
+        ttk.Label(guide_controls, text="Backing volume").pack(side="left")
         ttk.Scale(guide_controls, from_=0, to=1, variable=self.background_volume, length=145,
                   command=self.set_background_volume).pack(side="left", padx=8)
+        timing = ttk.Frame(self, padding=(14, 2))
+        timing.pack(fill="x")
+        ttk.Label(timing, text="Timing tolerance").pack(side="left", padx=(0, 8))
+        self.tolerance_menu = LocalizedChoices(
+            timing, self.tolerance, values=tuple(f"{ms} ms" for ms in Performance.timing_tolerances_ms),
+            state="readonly", width=8, style="Device.TCombobox",
+        )
+        self.tolerance_menu.pack(side="left")
         self.score = ScoreStrip(self, sheet)
         self.score.pack(fill="x")
-        ttk.Label(self, textvariable=self.status, padding=(14, 4)).pack(fill="x")
+        localized_label(self, self.status, padding=(14, 4)).pack(fill="x")
         self.roll = FallingRoll(self, sheet["practice"]["notes"])
         self.roll.pack(fill="both", expand=True)
         self.bind("<Configure>", self.resize_score, add=True)
         self.bind("<Destroy>", self.on_destroy, add=True)
         self.entry.bind("<Return>", lambda _: self.start())
         self.scan()
+        get_appearance(self).style_widget(self)
         self.entry.focus_set()
         self.entry.selection_range(0, "end")
 
@@ -249,7 +262,7 @@ class FallingNotes(tk.Frame):
             ports = []
             self.status.set(f"MIDI unavailable: {error}")
         choices = (*ports, COMPUTER_KEYBOARD, "No MIDI input")
-        self.menu.configure(values=choices)
+        self.menu.set_choices(choices)
         if self.device.get() not in choices:
             self.device.set(ports[0] if ports else "No MIDI input")
         self.show_input_hint()
@@ -260,7 +273,7 @@ class FallingNotes(tk.Frame):
         if self.device.get() == COMPUTER_KEYBOARD:
             self.status.set(f"{KEY_HINT} | Press Start to begin practice.")
         elif self.device.get() == "No MIDI input":
-            self.status.set("Start to watch the score, or choose 電腦鍵盤 to play.")
+            self.status.set("Start to watch the score, or choose Computer keyboard to play.")
         else:
             self.status.set("Press Start to play.")
 
@@ -282,6 +295,15 @@ class FallingNotes(tk.Frame):
     def set_background_volume(self, value):
         if self.sound is not None:
             self.sound.guide_volume = float(value)
+
+    def adjust_tempo(self, change):
+        try:
+            bpm = float(self.bpm.get())
+        except ValueError:
+            bpm = 100
+        if not math.isfinite(bpm):
+            bpm = 100
+        self.bpm.set(f"{max(20, min(400, bpm + change)):g}")
 
     def start(self):
         if self.game is not None:
@@ -317,7 +339,8 @@ class FallingNotes(tk.Frame):
         self.events = events
         practice = self.sheet["practice"]
         self.game = Performance(practice["notes"], practice["end"], bpm,
-                                QUARTERS_PER_BEAT[self.beat_unit.get()])
+                                QUARTERS_PER_BEAT[self.beat_unit.get()],
+                                tolerance_ms=int(self.tolerance.get().split()[0]))
         self.sound.guide = ScoreGuide(self.game.notes, self.sound.rate)
         self.set_background_volume(self.background_volume.get())
         self.toggle_background()
@@ -330,11 +353,12 @@ class FallingNotes(tk.Frame):
         self.tick()
 
     def controls(self, running):
-        for widget in (self.entry, self.start_button):
+        for widget in (*self.tempo_controls, self.start_button):
             widget.configure(state="disabled" if running else "normal")
         self.refresh.configure(state="normal")
         self.menu.configure(state="disabled" if running else "readonly")
         self.beat_menu.configure(state="disabled" if running else "readonly")
+        self.tolerance_menu.configure(state="disabled" if running else "readonly")
         self.stop_button.configure(state="normal" if running else "disabled")
 
     def tick(self):

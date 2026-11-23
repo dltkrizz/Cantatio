@@ -11,7 +11,7 @@ from piano import KeyboardPreview
 from canvas_scroll import bind_mousewheel
 from sheet_music import advance_score_pointer, draw_midi_marks, draw_score_pointer
 from midi_follow import pitch_name
-from ui_components import LoadingOverlay, configure_theme, pack_status_label
+from ui_components import LoadingOverlay, LocalizedChoices, configure_theme, localized_label, pack_status_label
 
 
 class MatchWorkspace(tk.Frame):
@@ -82,10 +82,10 @@ class MatchWorkspace(tk.Frame):
                                      style="InputMode.TRadiobutton", command=self.refresh_devices)
             button.pack(side="left")
             self.input_buttons[method] = button
-        self.device_menu = ttk.Combobox(controls, textvariable=self.device, values=("Default",),
+        self.device_menu = LocalizedChoices(controls, self.device, values=("Default",),
                                        state="readonly", width=14 if embedded else 27, style="Device.TCombobox")
         self.device_menu.grid(row=2, column=1, sticky="ew")
-        self.device_menu.bind("<<ComboboxSelected>>", self.show_device_status)
+        self.device_menu.bind("<<ComboboxSelected>>", self.show_device_status, add=True)
         button_style = "Compact.TButton" if embedded else "TButton"
         primary_style = "Compact.Primary.TButton" if embedded else "Primary.TButton"
         self.refresh_button = ttk.Button(controls, text="Refresh", command=self.refresh_and_reset, style=button_style)
@@ -102,7 +102,7 @@ class MatchWorkspace(tk.Frame):
         self.file_button.pack(side="left", padx=(0, 8))
         self.stop_button = ttk.Button(actions, text="Stop", command=self.stop, state="disabled", style=button_style)
         self.stop_button.pack(side="left")
-        ttk.Label(controls, textvariable=self.device_status, wraplength=395 if embedded else 750).grid(
+        localized_label(controls, self.device_status, wraplength=395 if embedded else 750).grid(
             row=3, column=0, columnspan=6, sticky="w", pady=(2 if embedded else 8, 0))
         controls.columnconfigure(1, weight=1)
         if embedded:
@@ -158,7 +158,7 @@ class MatchWorkspace(tk.Frame):
             self.devices[COMPUTER_KEYBOARD] = COMPUTER_KEYBOARD
         if self.device.get() != COMPUTER_KEYBOARD or COMPUTER_KEYBOARD not in self.devices:
             self.device.set("Default")
-        self.device_menu.configure(values=tuple(self.devices))
+        self.device_menu.set_choices(self.devices)
         self.sync_preview()
         self.device_status.set("Scanning input devices...")
         self._job("devices", input_type=self.input_type.get().lower())
@@ -178,7 +178,7 @@ class MatchWorkspace(tk.Frame):
         if count:
             self.device_status.set(f"{count} input device(s) found")
         elif self.input_type.get() == "MIDI":
-            self.device_status.set("No hardware input detected. Choose 電腦鍵盤 or match a file.")
+            self.device_status.set("No hardware input detected. Choose Computer keyboard or match a file.")
         else:
             self.device_status.set("No input devices detected. You can still match a performance file.")
 
@@ -418,7 +418,7 @@ class MatchWorkspace(tk.Frame):
                     self.status.set(f"Ready · {len(value)} notes loaded")
                 elif kind == "devices":
                     self.devices.update(value)
-                    self.device_menu.configure(values=tuple(self.devices))
+                    self.device_menu.set_choices(self.devices)
                     self.show_device_status()
                 elif kind == "beat":
                     self._show_beat(value)
