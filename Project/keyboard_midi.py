@@ -4,7 +4,7 @@ import sys
 from mido import Message
 
 
-COMPUTER_KEYBOARD = "電腦鍵盤"
+COMPUTER_KEYBOARD = "Computer keyboard"
 KEYS = dict(zip("awsedftgyhujk", range(60, 73)))
 KEY_HINT = "A S D F G H J K: white keys | W E T Y U: black keys | Z / X: octave down / up"
 # Tk on Windows uses Mod1 (0x0008) for Num Lock and 0x20000 for Alt.

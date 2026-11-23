@@ -10,9 +10,11 @@ from piano import PianoSound
 
 class Performance:
     perfect_window = .050
-    good_window = .140
+    default_tolerance_ms = 140
+    timing_tolerances_ms = (60, 80, 100, 140, 180, 220, 260, 300)
 
-    def __init__(self, notes, end_quarter, bpm, quarters_per_beat=1):
+    def __init__(self, notes, end_quarter, bpm, quarters_per_beat=1, *, tolerance_ms=default_tolerance_ms):
+        self.good_window = tolerance_ms / 1000
         self.seconds_per_quarter = 60 / bpm
         self.period = self.seconds_per_quarter * quarters_per_beat
         # Two voices written in unison can be played with one physical key.
@@ -32,7 +34,7 @@ class Performance:
 
     def expire(self, now):
         feedback = []
-        while self.expired < len(self.notes) and self.starts[self.expired] + self.good_window < now:
+        while self.expired < len(self.notes) and self.starts[self.expired] + self.good_window + 1e-9 < now:
             i = self.expired
             self.expired += 1
             if self.grades[i] is not None:

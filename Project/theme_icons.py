@@ -68,6 +68,34 @@ def theme_icon(root, name, color):
     return ImageTk.PhotoImage(image.resize((size, size), Image.Resampling.LANCZOS), master=root)
 
 
+def language_flag(root, code):
+    flag = Image.new("RGB", (120, 80), {"en": "#012169", "zh-TW": "#fe0000", "id": "white"}[code])
+    draw = ImageDraw.Draw(flag)
+    if code == "id":
+        draw.rectangle((0, 0, 119, 39), fill="#ce1126")
+    elif code == "zh-TW":
+        draw.rectangle((0, 0, 59, 39), fill="#000095")
+        points = []
+        for index in range(24):
+            angle = index * math.pi / 12
+            radius = 15 if index % 2 == 0 else 9
+            points.append((30 + radius * math.cos(angle), 20 + radius * math.sin(angle)))
+        draw.polygon(points, fill="white")
+        draw.ellipse((21, 11, 39, 29), fill="#000095")
+        draw.ellipse((22, 12, 38, 28), fill="white")
+    else:
+        for diagonal in ((0, 0, 120, 80), (0, 80, 120, 0)):
+            draw.line(diagonal, fill="white", width=15)
+            draw.line(diagonal, fill="#c8102e", width=5)
+        for axis in ((60, 0, 60, 80), (0, 40, 120, 40)):
+            draw.line(axis, fill="white", width=24)
+        for axis in ((60, 0, 60, 80), (0, 40, 120, 40)):
+            draw.line(axis, fill="#c8102e", width=14)
+    preview = Image.new("RGBA", (112, 80))
+    preview.paste(flag.resize((102, 68), Image.Resampling.LANCZOS), (5, 6))
+    return ImageTk.PhotoImage(preview, master=root)
+
+
 def text_size_preview(root, index, palette):
     scale = 4
     image = Image.new("RGBA", (112 * scale, 80 * scale))

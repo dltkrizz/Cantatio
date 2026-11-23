@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import tempfile
 import tkinter as tk
@@ -10,6 +11,95 @@ from matching_ui import MatchWorkspace
 
 
 class AppearanceTests(unittest.TestCase):
+    def test_information_opens_below_its_button_inside_the_main_window(self):
+        app = MusicApp(self.root)
+        self.root.update()
+        app.information_button.invoke()
+        self.root.update()
+        panel = app.information_panel
+        button = app.information_button
+        self.assertIs(panel.winfo_toplevel(), self.root)
+        self.assertEqual(panel.winfo_rooty(), button.winfo_rooty() + button.winfo_height() + 8)
+        self.assertEqual(panel.winfo_rootx() + panel.winfo_width(), button.winfo_rootx() + button.winfo_width())
+        panel.event_generate("<ButtonPress-1>", x=4, y=4)
+        self.assertIs(app.information_panel, panel)
+        app.home.event_generate("<ButtonPress-1>", x=4, y=4)
+        self.assertIsNone(app.information_panel)
+        button.invoke()
+        button.invoke()
+        self.assertIsNone(app.information_panel)
+
+    def test_library_background_matches_and_light_title_bar_restores(self):
+        with patch("test.Path.home", return_value=Path(self.directory.name)):
+            app = MusicApp(self.root)
+        logo = app.title_bar.winfo_children()[0]
+        for name in ("Midnight", "Light", "Dark", "Light"):
+            app.appearance.apply(name)
+            palette = app.appearance.palette
+            self.assertEqual(app.recent_list.cget("bg"), app.recent_list.master.cget("bg"))
+            self.assertEqual(str(app.recent_list.pack_info()["expand"]), "0")
+            expected = palette["surface" if name == "Light" else "header"]
+            self.assertEqual(app.title_bar.cget("bg"), expected)
+            self.assertEqual(logo.cget("fg"), palette["text"] if name == "Light" else "#ffffff")
+            self.assertEqual(app.close_title_button.cget("bg"), expected)
+
+    def test_library_opens_by_filename_with_previous_library_data(self):
+        directory = Path(self.directory.name)
+        score = directory / "Original.musicxml"
+        score.write_text("fixture", encoding="utf-8")
+        library = directory / ".cantatio-library.json"
+        saved = {"files": [str(score)], "names": {str(score): "Practice take"}}
+        library.write_text(json.dumps(saved), encoding="utf-8")
+        with patch("test.Path.home", return_value=directory):
+            app = MusicApp(self.root)
+        entry, = app.recent_list.winfo_children()
+        self.assertEqual(entry.cget("text"), score.name)
+        with patch.object(app, "load_score") as load:
+            entry.invoke()
+            load.assert_called_once_with(str(score))
+        self.assertEqual(json.loads(library.read_text(encoding="utf-8")), saved)
+        self.assertTrue(score.is_file())
+
+    def test_device_choice_changes_language_without_changing_its_value(self):
+        from keyboard_midi import COMPUTER_KEYBOARD
+        from ui_components import LocalizedChoices
+
+        app = MusicApp(self.root)
+        device = tk.StringVar(self.root, "Default")
+        menu = LocalizedChoices(self.root, device, ("Default", COMPUTER_KEYBOARD, "USB Piano"))
+        menu.current(1)
+        menu.event_generate("<<ComboboxSelected>>")
+        for code, label in (("zh-TW", "電腦鍵盤"), ("id", "Keyboard komputer"),
+                            ("en", "Computer keyboard")):
+            app.appearance.language = code
+            app.appearance.apply()
+            self.assertEqual(menu.get(), label)
+            self.assertEqual(device.get(), COMPUTER_KEYBOARD)
+            self.assertEqual(menu.cget("values")[-1], "USB Piano")
+
+    def test_title_actions_fit_and_language_cards_save(self):
+        app = MusicApp(self.root)
+        self.root.geometry("820x620")
+        app.appearance.text_size.set("Big")
+        app.appearance.apply()
+        self.root.update()
+        buttons = {child.cget("text"): child for child in app.title_bar.winfo_children()
+                   if child.winfo_class() == "TButton"}
+        for key in ("Navigation", "Settings", "Information"):
+            button = buttons[key]
+            self.assertGreaterEqual(button.winfo_height(), button.winfo_reqheight())
+            self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
+        app.open_settings()
+        self.root.update()
+        footer, _, canvas = app.settings_page.winfo_children()
+        self.assertFalse(any(widget.cget("text") == "Language" for widget in footer.winfo_children()))
+        canvas.yview_moveto(1)
+        self.assertAlmostEqual(canvas.yview()[1], 1)
+        for code, label in (("zh-TW", "導覽"), ("id", "Navigasi"), ("en", "Navigation")):
+            app.appearance.language_buttons[code].invoke()
+            self.assertEqual(buttons["Navigation"].cget("text"), label)
+            self.assertEqual(Appearance(self.root, self.path).language, code)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.path = Path(self.directory.name) / "settings.json"
