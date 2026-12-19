@@ -2,6 +2,7 @@
 
 LANGUAGES = {"en": "English", "zh-TW": "繁體中文", "id": "Bahasa Indonesia"}
 LABELS = {
+    "Home": ("首頁", "Beranda"),
     "Navigation": ("導覽", "Navigasi"),
     "Information": ("資訊", "Informasi"),
     "Settings": ("設定", "Pengaturan"),
@@ -17,12 +18,34 @@ LABELS = {
     "Done": ("完成", "Selesai"),
     "Workspace": ("工作區", "Ruang kerja"),
     "Match music": ("樂譜比對", "Cek musik"),
+    "Practice mode": ("練習模式", "Mode latihan"),
     "Falling notes": ("下落音符", "Nada jatuh"),
     "Piano": ("鋼琴", "Piano"),
+    "Compose Music": ("作曲", "Buat musik"),
     "Open score": ("開啟樂譜", "Buka partitur"),
     "New sheet": ("新增樂譜", "Partitur baru"),
     "Score zoom": ("樂譜縮放", "Zoom partitur"),
     "Library": ("曲庫", "Koleksi"),
+    "Your library": ("你的曲庫", "Koleksi Anda"),
+    "Open a file": ("開啟檔案", "Buka berkas"),
+    "Choose a mode": ("選擇模式", "Pilih mode"),
+    "RECENTLY OPENED": ("最近開啟", "BARU DIBUKA"),
+    "COMPOSED MUSIC": ("自創樂譜", "MUSIK KOMPOSISI"),
+    "Your composed pieces will appear here.": ("您創作的樂譜會顯示在這裡。", "Karya komposisi Anda akan muncul di sini."),
+    "CURRENT SCORE": ("目前樂譜", "PARTITUR SAAT INI"),
+    "COMPOSE": ("作曲", "BUAT MUSIK"),
+    "Click a score preview to choose Practice mode or Falling notes.": (
+        "點擊樂譜預覽以選擇練習模式或下落音符。",
+        "Klik pratinjau partitur untuk memilih Mode latihan atau Nada jatuh.",
+    ),
+    "Click a score preview to choose Practice mode, Falling notes, or Piano.": (
+        "點擊樂譜預覽以選擇練習模式、下落音符或鋼琴。",
+        "Klik pratinjau partitur untuk memilih Mode latihan, Nada jatuh, atau Piano.",
+    ),
+    "Open a score to practice, or start composing any time.": (
+        "開啟樂譜開始練習，或隨時開始作曲。",
+        "Buka partitur untuk berlatih, atau mulai membuat musik kapan saja.",
+    ),
     "Open": ("開啟", "Buka"),
     "Could not save changes to your library.": ("無法儲存曲庫變更。", "Perubahan koleksi tidak dapat disimpan."),
     "Your opened scores will appear here.": ("已開啟的樂譜會顯示在這裡。", "Partitur yang dibuka akan muncul di sini."),
@@ -70,5 +93,6 @@ LABELS = {
     ),
     "Cancel": ("取消", "Batal"),
     "Close": ("關閉", "Tutup"),
+    "Delete": ("刪除", "Hapus"),
     "Settings could not be saved to disk.": ("無法儲存設定。", "Pengaturan tidak dapat disimpan."),
 }

@@ -1,4 +1,5 @@
 """Isolated score following jobs; no Tk or device imports at startup."""
+from bisect import bisect_left
 import math
 import multiprocessing as mp
 from pathlib import Path
@@ -46,7 +47,30 @@ def load_notes(path):
     return result
 
 
-def listen_with_piano(port, enabled, connection, match_pitch):
+def onset_index_for_quarter(quarters, target_quarter):
+    """Map a target quarter-note offset to the first chord index at or after it."""
+    if not quarters or target_quarter is None or target_quarter <= 0:
+        return 0
+    index = bisect_left(quarters, float(target_quarter) - 1e-3)
+    return min(max(0, index), len(quarters) - 1)
+
+
+def drain_seek(control_events):
+    """Return the latest queued seek quarter, or None if no seek is pending."""
+    if control_events is None:
+        return None
+    latest = None
+    while True:
+        try:
+            kind, value = control_events.get_nowait()
+        except Empty:
+            break
+        if kind == "seek":
+            latest = value
+    return latest
+
+
+def listen_with_piano(port, enabled, connection, match_pitch, on_poll=None):
     """Use one MIDI port for monitoring and alignment. Check mute even while keys are held."""
     from piano import PianoSound
 
@@ -54,6 +78,8 @@ def listen_with_piano(port, enabled, connection, match_pitch):
     result = None
     try:
         while not port.closed:
+            if on_poll is not None and on_poll():
+                result = None
             if not enabled.is_set() and sound.stream is not None:
                 sound.close()
             for msg in port.iter_pending():
@@ -97,7 +123,8 @@ class KeyboardMidiPort:
 
 
 def check_midi_notes(connection, score_file, performance_file=None, device_name_or_index=None,
-                     score_pointer=True, play_sound=None, keyboard_events=None):
+                     score_pointer=True, play_sound=None, keyboard_events=None,
+                     start_quarter=None, control_events=None):
     import mido
     from midi_follow import MidiFollower, pitch_name
 
@@ -111,9 +138,28 @@ def check_midi_notes(connection, score_file, performance_file=None, device_name_
     origin = quarter_map(part.first_point.t)
     quarters = [float(quarter_map(beat_to_time(b)) - origin) for b in beats]
     positions = quarters if score_pointer else beats
+    prompt = ""
 
     def display_marks(marks):
         return [(positions[i], pitch, kind) for i, pitch, kind in sorted(marks)]
+
+    def seek_to(target_quarter):
+        idx = onset_index_for_quarter(quarters, target_quarter)
+        follower.seek(idx)
+        connection.send(("clear_marks", None))
+        connection.send(("wrong_note", False))
+        connection.send(("chord_done", False))
+        connection.send(("quarter", quarters[idx]))
+        connection.send(("beat", beats[idx]))
+        if prompt:
+            connection.send(("status", prompt))
+
+    def poll_control():
+        target = drain_seek(control_events)
+        if target is not None:
+            seek_to(target)
+            return True
+        return False
 
     def match_pitch(pitch):
         step, added, removed, finished = follower.press(pitch)
@@ -128,6 +174,7 @@ def check_midi_notes(connection, score_file, performance_file=None, device_name_
 
     def follow(messages):
         for msg in messages:
+            poll_control()
             if msg.type == "note_on" and msg.velocity > 0:
                 result = match_pitch(msg.note)
                 if result is not None:
@@ -142,7 +189,11 @@ def check_midi_notes(connection, score_file, performance_file=None, device_name_
     elif keyboard_events is not None:
         prompt = "Listening to computer keyboard."
         connection.send(("status", prompt))
-        result = listen_with_piano(KeyboardMidiPort(keyboard_events), play_sound, connection, match_pitch)
+        if start_quarter is not None and start_quarter > 0:
+            seek_to(start_quarter)
+        result = listen_with_piano(
+            KeyboardMidiPort(keyboard_events), play_sound, connection, match_pitch, on_poll=poll_control
+        )
     else:
         ports = mido.get_input_names()
         if not ports:
@@ -150,7 +201,9 @@ def check_midi_notes(connection, score_file, performance_file=None, device_name_
         with mido.open_input(device_name_or_index or ports[0]) as port:
             prompt = f"Listening to {port.name}."
             connection.send(("status", prompt))
-            result = (listen_with_piano(port, play_sound, connection, match_pitch)
+            if start_quarter is not None and start_quarter > 0:
+                seek_to(start_quarter)
+            result = (listen_with_piano(port, play_sound, connection, match_pitch, on_poll=poll_control)
                       if play_sound is not None else follow(port))
     connection.send(("complete", result))
 
@@ -203,16 +256,19 @@ class AudioPitchProcessor:
         return pitch if 21 <= pitch <= 108 else None
 
 
-def check_audio_notes(connection, score_file, device_name_or_index=None):
+def check_audio_notes(connection, score_file, device_name_or_index=None,
+                      start_quarter=None, control_events=None):
     from matchmaker.io.audio import AudioStream
 
     sample_rate = 44100
     stream = AudioStream(processor=AudioPitchProcessor(sample_rate), sample_rate=sample_rate,
                          hop_length=1024, device_name_or_index=device_name_or_index)
-    check_score_notes(connection, score_file, stream, "audio")
+    check_score_notes(connection, score_file, stream, "audio",
+                      start_quarter=start_quarter, control_events=control_events)
 
 
-def check_score_notes(connection, score_file, stream, input_label, performance_file=None):
+def check_score_notes(connection, score_file, stream, input_label, performance_file=None,
+                      start_quarter=None, control_events=None):
     from matchmaker.io.stream import STREAM_END
 
     part = load_score_part(score_file)
@@ -224,6 +280,7 @@ def check_score_notes(connection, score_file, stream, input_label, performance_f
     onsets = sorted(chords)
     beat_to_time, quarter_map = part.inv_beat_map, part.quarter_map
     origin = quarter_map(part.first_point.t)
+    quarters = [float(quarter_map(beat_to_time(b)) - origin) for b in onsets]
     prompt = ("Play one note at a time for audio tracking." if input_label == "audio"
               else "Listening for MIDI input.")
     connection.send(("status", "Matching file..." if performance_file else prompt))
@@ -232,14 +289,24 @@ def check_score_notes(connection, score_file, stream, input_label, performance_f
         connection.send(("quarter", float(quarter_map(beat_to_time(beat)) - origin)))
         connection.send(("beat", beat))
 
-    index, heard = 0, set()
+    index = onset_index_for_quarter(quarters, start_quarter) if not performance_file else 0
+    heard = set()
     playback_start = last_beat = None
     with stream:
         if not performance_file:
-            point_at(onsets[0])
+            point_at(onsets[index])
         while index < len(onsets):
+            target = drain_seek(control_events)
+            if target is not None and not performance_file:
+                index = onset_index_for_quarter(quarters, target)
+                heard.clear()
+                connection.send(("clear_marks", None))
+                connection.send(("wrong_note", False))
+                point_at(onsets[index])
+                connection.send(("status", prompt))
+                continue
             try:
-                event = stream.queue.get(timeout=1)
+                event = stream.queue.get(timeout=0.05 if control_events is not None else 1)
             except Empty:
                 if not stream.is_alive():
                     raise ValueError(f"The {input_label} input stopped unexpectedly.")
@@ -324,8 +391,16 @@ def run_job(connection, kind, options, cancelled=None):
                 check_midi_notes(connection, **midi_options, score_pointer=score_pointer)
                 return
             if score_pointer and options["input_type"] == "audio" and not options.get("performance_file"):
-                check_audio_notes(connection, options["score_file"], options.get("device_name_or_index"))
+                check_audio_notes(
+                    connection,
+                    options["score_file"],
+                    options.get("device_name_or_index"),
+                    start_quarter=options.get("start_quarter"),
+                    control_events=options.get("control_events"),
+                )
                 return
+            options.pop("start_quarter", None)
+            options.pop("control_events", None)
             from matchmaker import Matchmaker
             tracker = Matchmaker(**options, unfold_score=False)
             pace_file = score_pointer and bool(options.get("performance_file"))
@@ -409,6 +484,10 @@ class Job:
         if options.pop("computer_keyboard", False):
             self.keyboard_events = context.Queue()
             options["keyboard_events"] = self.keyboard_events
+        self.control_events = None
+        if options.pop("live_seek", False):
+            self.control_events = context.Queue()
+            options["control_events"] = self.control_events
         self.process = context.Process(target=run_job, args=(sender, kind, options, self.cancelled), daemon=True)
         try:
             self.process.start()
@@ -416,6 +495,8 @@ class Job:
             self.connection.close()
             if self.keyboard_events is not None:
                 self.keyboard_events.close()
+            if self.control_events is not None:
+                self.control_events.close()
             raise
         finally:
             sender.close()
@@ -426,6 +507,13 @@ class Job:
             self.sound_enabled.set()
         else:
             self.sound_enabled.clear()
+
+    def seek(self, quarter):
+        if self.control_events is not None and not self.terminal:
+            try:
+                self.control_events.put_nowait(("seek", float(quarter)))
+            except (OSError, ValueError):
+                pass
 
     def poll(self):
         events = []
@@ -469,5 +557,8 @@ class Job:
         if self.keyboard_events is not None:
             self.keyboard_events.cancel_join_thread()
             self.keyboard_events.close()
+        if self.control_events is not None:
+            self.control_events.cancel_join_thread()
+            self.control_events.close()
         if not self.process.is_alive():
             self.process.close()

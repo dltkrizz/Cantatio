@@ -37,6 +37,13 @@ class MidiFollower:
         self.fixed_marks = set()
         self.recent_marks = set()
 
+    def seek(self, index):
+        """Reset alignment to start expecting notes from the given chord index."""
+        index = max(0, min(int(index), len(self.chords) - 1))
+        self.paths = [Path(0, index, self.chords[index], ())]
+        self.fixed_marks.clear()
+        self.recent_marks.clear()
+
     def _consume(self, path, index, remaining, expected, cost, step):
         remaining = remaining - {expected}
         if not remaining:

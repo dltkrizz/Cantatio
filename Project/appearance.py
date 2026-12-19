@@ -32,6 +32,7 @@ class Appearance:
         self.theme_buttons = {}
         self.text_size_buttons = {}
         self.language_buttons = {}
+        self._class_options = {}
         settings = {}
         try:
             settings = json.loads(self.path.read_text(encoding="utf-8"))
@@ -91,6 +92,21 @@ class Appearance:
                             padding=(16, 12), anchor="w", font=self.ui_font(10, "bold"))
             style.map(key, background=[("disabled", bg), ("active", hover)],
                       foreground=[("disabled", fg)])
+        card_mode_styles = ("CardPractice.TButton", "CardFalling.TButton")
+        for key, (bg, fg, hover) in zip(card_mode_styles, mode_colors[self.name][:2]):
+            style.configure(key, background=bg, foreground=fg, borderwidth=0,
+                            padding=(14, 10), anchor="center", font=self.ui_font(10, "bold"))
+            style.map(key, background=[("disabled", bg), ("active", hover)],
+                      foreground=[("disabled", fg)])
+        delete_colors = {
+            "Light": ("#fde8e8", "#9b2c2c", "#fbd5d5"),
+            "Dark": ("#4a252d", "#ffb8c2", "#5d2f39"),
+            "Midnight": ("#421f2b", "#ffb8c2", "#552837"),
+        }[self.name]
+        style.configure("CardDelete.TButton", background=delete_colors[0], foreground=delete_colors[1],
+                        borderwidth=0, padding=(14, 10), anchor="center", font=self.ui_font(10, "bold"))
+        style.map("CardDelete.TButton", background=[("disabled", delete_colors[0]), ("active", delete_colors[2])],
+                  foreground=[("disabled", delete_colors[1])])
         style.configure("Primary.TButton", background=p["accent"], foreground=p["accent_text"],
                         borderwidth=0, padding=(19, 9), font=self.ui_font(10, "bold"))
         style.map("Primary.TButton", background=[("disabled", p["button"]), ("active", p["accent"])],
@@ -173,12 +189,41 @@ class Appearance:
                                             indent=2), encoding="utf-8")
             temporary.replace(self.path)
 
+    def _widget_options(self, widget):
+        key = type(widget)
+        options = self._class_options.get(key)
+        if options is None:
+            options = frozenset(widget.keys())
+            self._class_options[key] = options
+        return options
+
+    def _color_maps(self):
+        p = self.palette
+        light = self.name == "Light"
+        background = {
+            "white": p["surface"], "#ffffff": p["surface"], "#edf1f7": p["workspace"],
+            "#17243a": p["header"], "#e8f5ef": p["badge"], "#e7f0ed": p["button"],
+            "#fff5f3": "#fff5f3" if light else "#412c35",
+        }
+        foreground = {
+            "white": p["text"], "#ffffff": p["text"], "#17243a": p["text"],
+            "#52647b": p["muted"], "#718096": p["muted"], "#a7b5c8": p["muted"],
+            "#a0aabb": p["muted"], "#8a98aa": p["muted"], "#55c8a4": p["accent"],
+            "#209b7b": p["accent"], "#208369": p["badge_text"],
+            "#703e37": "#703e37" if light else "#ffc3b9",
+            "#963e32": "#963e32" if light else "#ffc3b9",
+        }
+        return background, foreground
+
     def style_widget(self, widget):
         self._paint(widget)
 
-    def _paint(self, widget):
+    def _paint(self, widget, *, maps=None, style=None):
         p = self.palette
-        options = widget.keys()
+        if maps is None:
+            maps = self._color_maps()
+        background, foreground = maps
+        options = self._widget_options(widget)
         if "text" in options and ("textvariable" not in options or not widget.cget("textvariable")):
             current = str(widget.cget("text"))
             original, rendered = getattr(widget, "_appearance_text", (current, current))
@@ -189,45 +234,41 @@ class Appearance:
                 widget._appearance_text = (original, translated)
                 if current != translated:
                     widget.configure(text=translated)
-        if "font" in widget.keys():
+        if "font" in options:
             if not hasattr(widget, "_appearance_font"):
                 parts = self.root.tk.splitlist(str(widget.cget("font")))
                 widget._appearance_font = parts[1:] if len(parts) >= 2 and parts[0] == UI_FONT else ()
             if widget._appearance_font:
                 size, *modifiers = widget._appearance_font
                 font = self.ui_font(int(size), *modifiers)
-                if self.root.tk.splitlist(str(widget.cget("font"))) != tuple(map(str, font)):
-                    widget.configure(font=font)
+                if getattr(widget, "_appearance_applied_font", None) != font:
+                    if self.root.tk.splitlist(str(widget.cget("font"))) != tuple(map(str, font)):
+                        widget.configure(font=font)
+                    widget._appearance_applied_font = font
         current_style = str(widget.cget("style")) if isinstance(widget, ttk.Button) else None
         if current_style is not None and current_style != "TempoStep.TButton" and current_style not in {
-                "PracticeMode.TButton", "FallingMode.TButton", "ComposeMode.TButton"}:
+                "PracticeMode.TButton", "FallingMode.TButton", "ComposeMode.TButton",
+                "CardPractice.TButton", "CardFalling.TButton", "CardDelete.TButton"}:
             from rounded_buttons import configure_rounded_buttons
             if not hasattr(widget, "_cantatio_base_button_style"):
                 widget._cantatio_base_button_style = current_style or "TButton"
             parent = widget.master
-            style = ttk.Style(self.root)
-            if "background" in parent.keys():
+            if style is None:
+                style = ttk.Style(self.root)
+            parent_options = self._widget_options(parent)
+            if "background" in parent_options:
                 parent_color = str(parent.cget("background"))
             else:
-                parent_style = str(parent.cget("style")) if "style" in parent.keys() else "TFrame"
+                parent_style = str(parent.cget("style")) if "style" in parent_options else "TFrame"
                 parent_color = style.lookup(parent_style or "TFrame", "background") or p["surface"]
             rounded_style = configure_rounded_buttons(self.root, style, p, self.name,
                                                       parent_color, widget._cantatio_base_button_style)
             if current_style != rounded_style:
                 widget.configure(style=rounded_style)
-        background = {"white": p["surface"], "#ffffff": p["surface"], "#edf1f7": p["workspace"],
-                      "#17243a": p["header"], "#e8f5ef": p["badge"], "#e7f0ed": p["button"],
-                      "#fff5f3": "#fff5f3" if self.name == "Light" else "#412c35"}
-        foreground = {"white": p["text"], "#ffffff": p["text"], "#17243a": p["text"],
-                      "#52647b": p["muted"], "#718096": p["muted"], "#a7b5c8": p["muted"],
-                      "#a0aabb": p["muted"], "#8a98aa": p["muted"], "#55c8a4": p["accent"],
-                      "#209b7b": p["accent"], "#208369": p["badge_text"],
-                      "#703e37": "#703e37" if self.name == "Light" else "#ffc3b9",
-                      "#963e32": "#963e32" if self.name == "Light" else "#ffc3b9"}
         if not isinstance(widget, ttk.Widget):
             if not hasattr(widget, "_appearance_original"):
                 widget._appearance_original = {key: str(widget.cget(key)) for key in
-                    ("background", "foreground", "highlightbackground") if key in widget.keys()}
+                    ("background", "foreground", "highlightbackground") if key in options}
             changes = {}
             for key, original in widget._appearance_original.items():
                 if key == "highlightbackground":
@@ -236,16 +277,18 @@ class Appearance:
                     changes[key] = (background if key == "background" else foreground)[original.lower()]
                 if key == "foreground" and widget._appearance_original.get("background", "").lower() == "#17243a":
                     changes[key] = "#ffffff" if original.lower() in {"white", "#ffffff"} else "#c0d6ee"
-            if changes:
+            if changes and getattr(widget, "_appearance_applied_colors", None) != changes:
                 widget.configure(**changes)
+                widget._appearance_applied_colors = changes
             if isinstance(widget, tk.Canvas):
-                widget.itemconfigure("document_title", fill=p["text"])
+                if widget.find_withtag("document_title"):
+                    widget.itemconfigure("document_title", fill=p["text"])
                 if widget.find_withtag("page_shadow"):
                     from sheet_music import page_shadow_color
                     for depth in range(1, 8):
                         widget.itemconfigure(f"page_shadow_{depth}", fill=page_shadow_color(widget, depth))
         for child in widget.winfo_children():
-            self._paint(child)
+            self._paint(child, maps=maps, style=style)
 
     def subscribe(self, widget, callback):
         self.listeners.append(callback)

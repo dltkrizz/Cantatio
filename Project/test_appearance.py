@@ -37,7 +37,7 @@ class AppearanceTests(unittest.TestCase):
             app.appearance.apply(name)
             palette = app.appearance.palette
             self.assertEqual(app.recent_list.cget("bg"), app.recent_list.master.cget("bg"))
-            self.assertEqual(str(app.recent_list.pack_info()["expand"]), "0")
+            self.assertEqual(app.recent_list.winfo_manager(), "canvas")
             expected = palette["surface" if name == "Light" else "header"]
             self.assertEqual(app.title_bar.cget("bg"), expected)
             self.assertEqual(logo.cget("fg"), palette["text"] if name == "Light" else "#ffffff")
@@ -52,11 +52,18 @@ class AppearanceTests(unittest.TestCase):
         library.write_text(json.dumps(saved), encoding="utf-8")
         with patch("test.Path.home", return_value=directory):
             app = MusicApp(self.root)
-        entry, = app.recent_list.winfo_children()
-        self.assertEqual(entry.cget("text"), score.name)
+        self.root.update()
+        card = app.library_cards[str(score)]
+        self.assertEqual(card["title"].cget("text"), score.name)
+        self.assertTrue(str(card["preview"].cget("image")))
+        card["preview"].event_generate("<ButtonPress-1>", x=4, y=4)
+        self.root.update()
+        self.assertIsNotNone(app.library_dropdown)
+        practice_button = app.library_dropdown.mode_buttons["practice"][0]
         with patch.object(app, "load_score") as load:
-            entry.invoke()
-            load.assert_called_once_with(str(score))
+            practice_button.invoke()
+            load.assert_called_once_with(str(score.resolve()))
+        self.assertIsNone(app.library_dropdown)
         self.assertEqual(json.loads(library.read_text(encoding="utf-8")), saved)
         self.assertTrue(score.is_file())
 
@@ -85,7 +92,7 @@ class AppearanceTests(unittest.TestCase):
         self.root.update()
         buttons = {child.cget("text"): child for child in app.title_bar.winfo_children()
                    if child.winfo_class() == "TButton"}
-        for key in ("Navigation", "Settings", "Information"):
+        for key in ("Home", "Settings", "Information"):
             button = buttons[key]
             self.assertGreaterEqual(button.winfo_height(), button.winfo_reqheight())
             self.assertGreaterEqual(button.winfo_width(), button.winfo_reqwidth())
@@ -95,10 +102,15 @@ class AppearanceTests(unittest.TestCase):
         self.assertFalse(any(widget.cget("text") == "Language" for widget in footer.winfo_children()))
         canvas.yview_moveto(1)
         self.assertAlmostEqual(canvas.yview()[1], 1)
-        for code, label in (("zh-TW", "導覽"), ("id", "Navigasi"), ("en", "Navigation")):
+        for code, label in (("zh-TW", "首頁"), ("id", "Beranda"), ("en", "Home")):
             app.appearance.language_buttons[code].invoke()
-            self.assertEqual(buttons["Navigation"].cget("text"), label)
+            self.assertEqual(buttons["Home"].cget("text"), label)
             self.assertEqual(Appearance(self.root, self.path).language, code)
+        # Clicking the cantatio. logo returns to Home just like the Home button.
+        self.assertFalse(app.home.winfo_manager())
+        app.logo_label.event_generate("<ButtonPress-1>", x=10, y=10)
+        self.root.update()
+        self.assertEqual(app.home.winfo_manager(), "pack")
 
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()

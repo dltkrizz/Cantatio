@@ -287,10 +287,10 @@ class PianoPanel(ttk.Frame):
         mixer = ttk.Frame(self)
         mixer.pack(fill="x")
         ttk.Checkbutton(mixer, text="Enable metronome", variable=self.metronome,
-                        command=self.update_metronome).pack(side="left")
-        ttk.Label(mixer, text="Metronome volume").pack(side="left", padx=(8, 4))
+                        command=self.update_metronome).pack(anchor="w")
+        ttk.Label(mixer, text="Metronome volume").pack(anchor="w", pady=(4, 2))
         ttk.Scale(mixer, from_=0, to=1, variable=self.metronome_volume, length=105,
-                  command=self.set_metronome_volume).pack(side="left")
+                  command=self.set_metronome_volume).pack(anchor="w", pady=(0, 4))
         self.bpm.trace_add("write", self.update_metronome)
         pack_status_label(self, self.midi_status, 320)
         pack_status_label(self, self.message, 395)

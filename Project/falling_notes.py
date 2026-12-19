@@ -70,24 +70,29 @@ class ScoreStrip(tk.Canvas):
                 x = (w-size[0])/2
                 self.create_image(x, y, image=photo, anchor="nw")
                 if index == 0:
-                    self.cursor_layout = (system, left, top, scale, x, y, crop_h)
+                    x1, y1, x2, y2 = system["bounds"]
+                    points = dict(system["anchors"])
+                    end = self.starts[i+1] if i+1 < len(self.starts) else self.sheet["practice"]["end"]
+                    points.setdefault(end, x2)
+                    times = sorted(points)
+                    xs = [points[t] for t in times]
+                    cursor_top = y + max(0, y1-top)*scale
+                    cursor_bottom = min(h, y + min(crop_h, y2-top)*scale)
+                    self.cursor_layout = (times, xs, left, scale, x, cursor_top, cursor_bottom)
                 y += size[1]
             self.cursor = self.create_line(0, 0, 0, h, fill="#118878", width=3)
+            self._last_cursor_x = None
             self.layout = (i, w, h)
-        system, left, top, scale, offset_x, offset_y, crop_h = self.cursor_layout
-        x1, y1, x2, y2 = system["bounds"]
-        points = dict(system["anchors"])
-        end = self.starts[i+1] if i+1 < len(self.starts) else self.sheet["practice"]["end"]
-        points.setdefault(end, x2)
-        times = sorted(points)
+        times, xs, left, scale, offset_x, cursor_top, cursor_bottom = self.cursor_layout
         j = max(0, bisect_right(times, quarter)-1)
-        x = points[times[j]]
+        x = xs[j]
         if j+1 < len(times):
             q0, q1 = times[j], times[j+1]
-            x += (points[q1]-x) * max(0, min(1, (quarter-q0)/max(.001, q1-q0)))
+            x += (xs[j+1]-x) * max(0, min(1, (quarter-q0)/max(.001, q1-q0)))
         px = offset_x + (x-left)*scale
-        self.coords(self.cursor, px, offset_y+max(0, y1-top)*scale,
-                    px, min(h, offset_y+min(crop_h, y2-top)*scale))
+        if self._last_cursor_x is None or abs(px - self._last_cursor_x) >= 0.5:
+            self._last_cursor_x = px
+            self.coords(self.cursor, px, cursor_top, px, cursor_bottom)
 
 
 class FallingRoll(tk.Canvas):
@@ -98,11 +103,13 @@ class FallingRoll(tk.Canvas):
         self.pitches = range(low - int(low % 12 in BLACK), high + int(high % 12 in BLACK) + 1)
         self.piano_keys = {}
         self.active = set()
+        self.bar_items = {}
         self.bind("<Configure>", lambda _: self.layout_keys())
 
     def layout_keys(self):
         self.delete("all")
         self.piano_keys.clear()
+        self.bar_items.clear()
         w, h = self.winfo_width(), self.winfo_height()
         self.line = h - min(88, max(40, h * .20))
         width = w / sum(p % 12 not in BLACK for p in self.pitches)
@@ -129,7 +136,9 @@ class FallingRoll(tk.Canvas):
     def reset(self):
         self.next_note = 0
         self.visible = []
+        self.bar_items.clear()
         self.delete("moving")
+        self.delete("feedback")
         for p in self.active:
             self.itemconfigure(self.piano_keys[p][2], fill=self.piano_keys[p][3])
         self.active.clear()
@@ -142,29 +151,50 @@ class FallingRoll(tk.Canvas):
                 _, _, key, base = self.piano_keys[p]
                 self.itemconfigure(key, fill=(HIGH if p >= 60 else LOW) if p in held else base)
         self.active = self.piano_keys.keys() & held
-        self.delete("moving")
         look = 4 * game.seconds_per_quarter
         while self.next_note < len(game.notes) and game.starts[self.next_note] <= now + look:
             self.visible.append(self.next_note)
             self.next_note += 1
-        self.visible = [i for i in self.visible if game.notes[i][1] >= now]
+        still_visible = []
+        for i in self.visible:
+            if game.notes[i][1] >= now:
+                still_visible.append(i)
+            elif i in self.bar_items:
+                self.delete(self.bar_items.pop(i)[0])
+        self.visible = still_visible
+        half_bar = self.bar_width / 2
+        line = self.line
         for i in self.visible:
             start, end, p = game.notes[i]
             left, right, _, _ = self.piano_keys[p]
-            bottom = min(self.line-2, self.line*(1-(start-now)/look))
+            bottom = min(line-2, line*(1-(start-now)/look))
             if bottom <= 0:
+                if i in self.bar_items:
+                    self.delete(self.bar_items.pop(i)[0])
                 continue
-            top = max(0, min(bottom-4, self.line*(1-(end-now)/look) + 1))
+            top = max(0, min(bottom-4, line*(1-(end-now)/look) + 1))
             color = GRADE_COLORS.get(game.grades[i], HIGH if p >= 60 else LOW)
             center = (left+right)/2
-            self.create_rectangle(center-self.bar_width/2, top, center+self.bar_width/2, bottom,
-                                  fill=color, outline="", tags="moving")
-        for index, (at, p, grade) in enumerate(feedback):
-            if p in self.piano_keys:
-                a, b = self.piano_keys[p][:2]
-                x = min(max(32, (a+b)/2), self.winfo_width()-32)
-                self.create_text(x, self.line-16-(now-at)*30-(index%3)*15, text=grade,
-                                 fill=GRADE_COLORS[grade], font=(UI_FONT, 10, "bold"), tags="moving")
+            x1, x2 = center - half_bar, center + half_bar
+            existing = self.bar_items.get(i)
+            if existing is None:
+                item = self.create_rectangle(x1, top, x2, bottom, fill=color, outline="", tags="moving")
+                self.bar_items[i] = (item, color)
+            else:
+                item, prev_color = existing
+                self.coords(item, x1, top, x2, bottom)
+                if prev_color != color:
+                    self.itemconfigure(item, fill=color)
+                    self.bar_items[i] = (item, color)
+        self.delete("feedback")
+        if feedback:
+            canvas_w = self.winfo_width()
+            for index, (at, p, grade) in enumerate(feedback):
+                if p in self.piano_keys:
+                    a, b = self.piano_keys[p][:2]
+                    x = min(max(32, (a+b)/2), canvas_w-32)
+                    self.create_text(x, line-16-(now-at)*30-(index%3)*15, text=grade,
+                                     fill=GRADE_COLORS[grade], font=(UI_FONT, 10, "bold"), tags="feedback")
 
 
 class FallingNotes(tk.Frame):
@@ -349,6 +379,7 @@ class FallingNotes(tk.Frame):
         self.held = set()
         self.feedback = []
         self.roll.reset()
+        self._last_tick_status = None
         self.controls(True)
         self.tick()
 
@@ -389,13 +420,16 @@ class FallingNotes(tk.Frame):
         self.roll.show(game, now, {p for _, p in self.held}, self.feedback)
         self.score.show(max(0, now/game.seconds_per_quarter))
         if now < 0:
-            self.status.set(f"Count in   {min(4, math.ceil(-now/game.period))}")
+            status_text = f"Count in   {min(4, math.ceil(-now/game.period))}"
         else:
-            self.status.set("     ".join(f"{name}  {count}" for name, count in game.counts.items()))
+            status_text = "     ".join(f"{name}  {count}" for name, count in game.counts.items())
+        if status_text != getattr(self, "_last_tick_status", None):
+            self._last_tick_status = status_text
+            self.status.set(status_text)
         if now > game.end:
             self.finish()
         else:
-            self.timer = self.after(12, self.tick)
+            self.timer = self.after(16, self.tick)
 
     def release_devices(self):
         if self.port is not None:

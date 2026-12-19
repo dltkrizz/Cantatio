@@ -1,12 +1,25 @@
 from ui_fonts import UI_FONT
+from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
+from queue import Empty, SimpleQueue
+import threading
 import tkinter as tk
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
 from time import monotonic
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 from canvas_scroll import bind_mousewheel
+from library_thumbnails import (
+    THUMB_HEIGHT,
+    THUMB_WIDTH,
+    load_cached_thumbnail,
+    placeholder_thumbnail,
+    render_first_page_thumbnail,
+    save_thumbnail_from_png,
+    thumbnail_cache_path,
+)
 from matching_engine import Job, SCORE_SUFFIXES
 from file_drop import FileDrop
 from score_recognition import SCAN_SUFFIXES
@@ -14,7 +27,7 @@ from sheet_music import draw_page_shadow, draw_sheet, live_note_image, prepare_s
 from measure_hover import get_measure_hover
 from logo_font import logo_font
 from ui_components import LoadingOverlay, ImportErrorBanner, configure_theme, localized_label
-from theme_icons import sidebar_icon
+from theme_icons import compose_preview, rounded_plus_button, sidebar_icon
 from window_chrome import WindowChrome
 
 
@@ -51,6 +64,7 @@ class MusicApp:
         self.piano_flyout = None
         self.piano_directory = None
         self.piano_take = 0
+        self.last_composed_path = None
         self.live_notes = None
         self.live_note_images = {}
         self.live_systems = 4
@@ -77,6 +91,33 @@ class MusicApp:
         self.sidebar_icon_updates = {}
         self.information_panel = None
         self.falling_panel = None
+        self.library_dropdown = None
+        self.library_dropdown_path = None
+        self.library_dropdown_anchor = None
+        self.library_dropdown_row = None
+        self.library_dropdown_section = None
+        self.library_dropdown_icons = {}
+        self.library_dropdown_job = None
+        self.library_pointer_job = None
+        self.hovered_library_card = None
+        self.composed_files = []
+        self.library_home_icons = {}
+        self.library_cards = {}
+        self.library_thumbnails = {}
+        self.library_thumbnail_images = {}
+        self.placeholder_thumbnails = {}
+        self.thumbnail_queue = None
+        self.thumbnail_results = SimpleQueue()
+        self.thumbnail_stop = threading.Event()
+        self.thumbnail_worker = None
+        self.pending_thumbnails = set()
+        self.pending_library_mode = None
+        self.opened_score_path = None
+        self.library_columns = 0
+        self._library_canvas_width = None
+        self._card_font_cache = {}
+        self._card_title_cache = {}
+        self.sidebar_resize_handles = {}
 
         self.chrome = WindowChrome(self.root)
         self.chrome.fit_initial_window(1280, 840)
@@ -105,9 +146,11 @@ class MusicApp:
         bar = self.title_bar = tk.Frame(self.root, bg=self.COLORS["ink"], height=56, highlightthickness=0)
         bar.pack(fill="x")
         bar.pack_propagate(False)
-        title = tk.Label(bar, text="cantatio.", bg=self.COLORS["ink"], fg="white",
-                         font=logo_font(self.root, -44), padx=12, pady=0,
-                         borderwidth=0, highlightthickness=0)
+        title = self.logo_label = tk.Label(
+            bar, text="cantatio.", bg=self.COLORS["ink"], fg="white",
+            font=logo_font(self.root, -44), padx=12, pady=0,
+            borderwidth=0, highlightthickness=0, cursor="hand2",
+        )
         title.pack(side="left", fill="y")
 
         def apply_title_colors(palette):
@@ -121,15 +164,16 @@ class MusicApp:
 
         self.appearance.subscribe(title, apply_title_colors)
         self.chrome.make_draggable(bar)
-        self.chrome.make_draggable(title)
+        title.bind("<ButtonPress-1>", lambda _: self.show_library(), add=True)
         self.close_title_button = self.create_title_button(bar, "×", self.root.destroy, close=True)
         self.title_inset = 5
         self.create_title_button(bar, "□", self.toggle_maximize)
         self.create_title_button(bar, "−", self.chrome.minimize)
 
-        self.root.bind("<Control-o>", lambda _: self.open_score())
+        self.root.bind("<Control-o>", lambda _: self.open_library_file() if self.home.winfo_manager() else self.open_score())
         self.root.bind("<Control-comma>", lambda _: self.open_settings())
         self.root.bind("<Escape>", self.escape_loading, add=True)
+        self.root.bind("<Delete>", self.delete_selected_library_file, add=True)
         self.root.bind("<F11>", self.toggle_fullscreen)
         bar.bind("<Configure>", self.fit_title_controls, add=True)
         self.information_button = ttk.Button(bar, text="Information", style="Compact.TButton",
@@ -137,76 +181,292 @@ class MusicApp:
         self.information_button.pack(side="right", padx=8)
         self.information_button.bind("<Configure>", self.place_information, add=True)
         self.root.bind("<Configure>", self.place_information, add=True)
+        self.root.bind("<Configure>", self.on_root_configure, add=True)
         ttk.Button(bar, text="Settings", style="Compact.TButton",
                    command=self.open_settings).pack(side="right", padx=4)
-        ttk.Button(bar, text="Navigation", style="Compact.TButton",
-                   command=self.show_library).pack(side="right", padx=4)
+        self.home_button = ttk.Button(bar, text="Home", style="Compact.TButton",
+                                      command=self.show_library)
+        self.home_button.pack(side="right", padx=4)
+
+    def on_root_configure(self, event=None):
+        return
 
     def create_library_home(self, body):
         self.library_file = Path.home() / ".cantatio-library.json"
+        self.thumbnail_cache_dir = self.library_file.parent / ".cantatio-thumbnails"
+        self.compositions_dir = self.library_file.parent / ".cantatio-compositions"
         self.library_metadata = None
+        self.composed_files = []
         try:
             saved = json.loads(self.library_file.read_text(encoding="utf-8"))
+            raw_composed = []
             if isinstance(saved, dict):
                 self.library_metadata = saved
+                raw_composed = saved.get("composed", [])
                 saved = saved.get("files", [])
-            self.recent_files = [str(Path(p)) for p in saved
-                                 if isinstance(p, str) and not self.is_temporary_composition(p)]
+            composed_set = set()
+            for p in raw_composed:
+                if isinstance(p, str) and not self.is_temporary_composition(p):
+                    norm = str(Path(p))
+                    if norm not in composed_set:
+                        composed_set.add(norm)
+                        self.composed_files.append(norm)
+            self.recent_files = []
+            for p in saved:
+                if not isinstance(p, str) or self.is_temporary_composition(p):
+                    continue
+                norm = str(Path(p))
+                if self.is_composed_file(norm):
+                    if norm not in composed_set:
+                        composed_set.add(norm)
+                        self.composed_files.append(norm)
+                elif norm not in composed_set:
+                    self.recent_files.append(norm)
         except (OSError, ValueError, TypeError):
             self.recent_files = []
+            self.composed_files = []
         self.sidebar.pack_forget()
+        if self.sidebar in self.sidebar_resize_handles:
+            self.sidebar_resize_handles[self.sidebar].pack_forget()
         self.page_host.pack_forget()
         self.document_sidebar.pack_forget()
         self.home = tk.Frame(body, bg=self.COLORS["workspace"])
         self.home.pack(fill="both", expand=True)
-        for column in (0, 1):
-            self.home.grid_columnconfigure(column, weight=1, uniform="home", minsize=320)
+        self.home.grid_columnconfigure(0, weight=3, minsize=460)
+        self.home.grid_columnconfigure(1, weight=1, minsize=260)
         self.home.grid_rowconfigure(0, weight=1)
-        left = tk.Frame(self.home, bg="white", padx=32, pady=28)
-        left.grid(row=0, column=0, sticky="nsew")
-        tk.Label(left, text="Your library", bg="white", fg=self.COLORS["ink"],
-                 font=(UI_FONT, 22, "bold")).pack(anchor="w")
-        tk.Label(left, text="Open a score or pick up where you left off.", bg="white",
-                 fg=self.COLORS["muted"], font=(UI_FONT, 10)).pack(anchor="w", pady=(6, 16))
-        ttk.Button(left, text="Open a file", command=self.open_library_file).pack(anchor="w")
-        tk.Label(left, text="RECENTLY OPENED", bg="white", fg=self.COLORS["muted"],
-                 font=(UI_FONT, 9, "bold")).pack(anchor="w", pady=(24, 8))
-        self.recent_list = tk.Frame(left, bg="white")
-        self.recent_list.pack(fill="both", expand=True)
-        self.library_status = tk.StringVar(value="")
-        localized_label(left, self.library_status, wraplength=420, justify="left").pack(anchor="w", pady=(8, 0))
 
-        right = tk.Frame(self.home, bg=self.COLORS["workspace"], padx=32, pady=28)
+        left = tk.Frame(self.home, bg="white", padx=28, pady=24)
+        left.grid(row=0, column=0, sticky="nsew")
+        header_row = tk.Frame(left, bg="white")
+        header_row.pack(fill="x")
+        title_box = tk.Frame(header_row, bg="white")
+        title_box.pack(side="left", fill="x", expand=True)
+        title_line = tk.Frame(title_box, bg="white")
+        title_line.pack(anchor="w")
+        tk.Label(title_line, text="Your library", bg="white", fg=self.COLORS["ink"],
+                 font=(UI_FONT, 22, "bold")).pack(side="left")
+        self.library_count_badge = tk.Label(
+            title_line, text="", bg="#e8f5ef", fg="#208369",
+            font=(UI_FONT, 8, "bold"), padx=8, pady=2,
+        )
+        tk.Label(title_box, text="Click a score preview to choose Practice mode or Falling notes.",
+                 bg="white", fg=self.COLORS["muted"], font=(UI_FONT, 10),
+                 wraplength=540, justify="left").pack(anchor="w", pady=(4, 0))
+        self.open_library_hovered = False
+        self.open_library_button = tk.Button(
+            header_row,
+            text="",
+            command=self.open_library_file,
+            borderwidth=0,
+            highlightthickness=0,
+            relief="flat",
+            overrelief="flat",
+            cursor="hand2",
+            padx=0,
+            pady=0,
+        )
+        self.open_library_button.pack(side="right", anchor="n", padx=(12, 0), pady=2)
+
+        def set_open_hover(value):
+            if self.open_library_hovered != value:
+                self.open_library_hovered = value
+                self.paint_open_library_button(self.appearance.palette)
+
+        self.open_library_button.bind("<Enter>", lambda _: set_open_hover(True), add=True)
+        self.open_library_button.bind("<Leave>", lambda _: set_open_hover(False), add=True)
+
+        self.library_header_divider = tk.Frame(left, height=1, bg=self.COLORS["border"], highlightthickness=0)
+        self.library_header_divider.pack(fill="x", pady=(16, 12))
+
+        scroller = tk.Frame(left, bg="white", highlightthickness=0)
+        scroller.pack(fill="both", expand=True)
+        self.library_scrollbar = ttk.Scrollbar(scroller, orient="vertical",
+                                               style="Workspace.Vertical.TScrollbar")
+        self.library_canvas = tk.Canvas(scroller, bg="white", highlightthickness=0, yscrollincrement=24)
+        self.library_canvas.pack(side="left", fill="both", expand=True)
+        self.library_scrollbar.configure(command=self.library_canvas.yview)
+        self.recent_list = tk.Frame(self.library_canvas, bg="white")
+        self.recent_list_window = self.library_canvas.create_window(
+            (0, 0), window=self.recent_list, anchor="nw"
+        )
+        self.recent_heading = tk.Label(
+            self.recent_list, text="RECENTLY OPENED", bg="white", fg=self.COLORS["muted"],
+            font=(UI_FONT, 9, "bold"),
+        )
+        self.recent_heading.pack(anchor="w", pady=(0, 12))
+        self.recent_grid = tk.Frame(self.recent_list, bg="white")
+        self.recent_grid.pack(fill="x")
+
+        self.composed_divider = tk.Frame(self.recent_list, height=1, bg=self.COLORS["border"], highlightthickness=0)
+        self.composed_divider.pack(fill="x", pady=(10, 14))
+        self.composed_heading = tk.Label(
+            self.recent_list, text="COMPOSED MUSIC", bg="white", fg=self.COLORS["muted"],
+            font=(UI_FONT, 9, "bold"),
+        )
+        self.composed_heading.pack(anchor="w", pady=(0, 12))
+        self.composed_grid = tk.Frame(self.recent_list, bg="white")
+        self.composed_grid.pack(fill="x")
+
+        def sync_library_scroll(first, last):
+            self.library_scrollbar.set(first, last)
+            if float(first) <= 0 and float(last) >= 1:
+                if self.library_scrollbar.winfo_manager():
+                    self.library_scrollbar.pack_forget()
+            elif not self.library_scrollbar.winfo_manager():
+                self.library_scrollbar.pack(side="right", fill="y", before=self.library_canvas)
+
+        def on_library_canvas_configure(event):
+            if event.widget is not self.library_canvas:
+                return
+            width = max(1, event.width)
+            if width != self._library_canvas_width:
+                self._library_canvas_width = width
+                self.library_canvas.itemconfigure(self.recent_list_window, width=width)
+                self.layout_library_cards(width)
+                self.update_library_scrollregion()
+
+        self.library_canvas.configure(yscrollcommand=sync_library_scroll)
+        self.library_canvas.bind("<Configure>", on_library_canvas_configure, add=True)
+        self.library_canvas.bind("<Leave>", self.on_library_canvas_leave, add=True)
+        self.recent_list.bind("<Configure>", lambda _: self.update_library_scrollregion(), add=True)
+        bind_mousewheel(self.library_canvas, on_scroll=lambda: self.set_hovered_library_card(None))
+        self.bind_library_wheel(self.recent_list)
+
+        self.library_status = tk.StringVar(value="")
+        localized_label(left, self.library_status, wraplength=540, justify="left").pack(anchor="w", pady=(10, 0))
+
+        right = tk.Frame(self.home, bg=self.COLORS["workspace"], padx=24, pady=24)
         right.grid(row=0, column=1, sticky="nsew")
-        tk.Label(right, text="Choose a mode", bg=self.COLORS["workspace"], fg=self.COLORS["ink"],
-                 font=(UI_FONT, 22, "bold")).pack(anchor="w")
-        tk.Label(right, text="Open a score to practice, or start composing any time.",
-                 bg=self.COLORS["workspace"], fg=self.COLORS["muted"]).pack(anchor="w", pady=(6, 18))
-        self.home_practice = ttk.Button(right, text="Practice mode", style="PracticeMode.TButton",
-                                        command=self.start_practice, state="disabled")
-        self.home_practice.pack(fill="x", pady=5)
-        self.home_falling = ttk.Button(right, text="Falling notes", style="FallingMode.TButton",
-                                       command=self.start_falling, state="disabled")
-        self.home_falling.pack(fill="x", pady=5)
-        self.home_compose = ttk.Button(right, text="Compose Music", style="ComposeMode.TButton",
+        tk.Label(right, text="Compose mode", bg=self.COLORS["workspace"], fg=self.COLORS["ink"],
+                 font=(UI_FONT, 20, "bold")).pack(anchor="w")
+        tk.Label(right, text="Record piano notes on a blank sheet and export them to MusicXML.",
+                 bg=self.COLORS["workspace"], fg=self.COLORS["muted"],
+                 wraplength=240, justify="left").pack(anchor="w", pady=(4, 16))
+
+        self.home_compose_card = tk.Frame(
+            right, bg="white", padx=16, pady=16,
+            highlightthickness=1, highlightbackground=self.COLORS["border"],
+            cursor="hand2",
+        )
+        self.home_compose_card.pack(fill="both", expand=True)
+
+        self.home_compose_art = tk.Label(self.home_compose_card, bg="white", borderwidth=0,
+                                         highlightthickness=0, cursor="hand2")
+        self.home_compose_art.pack(pady=(2, 14))
+
+        tk.Label(self.home_compose_card, text="Start from a blank piano sheet", bg="white",
+                 fg=self.COLORS["ink"], font=(UI_FONT, 11, "bold"),
+                 wraplength=220, justify="left").pack(anchor="w", pady=(0, 8))
+
+        highlights = (
+            "Play with a MIDI or computer keyboard",
+            "Live notation on a 4/4 piano sheet",
+            "Save and export your take as MusicXML",
+        )
+        for line in highlights:
+            tk.Label(self.home_compose_card, text=f"•  {line}", bg="white",
+                     fg=self.COLORS["muted"], font=(UI_FONT, 9),
+                     wraplength=220, justify="left").pack(anchor="w", pady=2)
+
+        self.home_compose = ttk.Button(self.home_compose_card, text="Compose Music", style="ComposeMode.TButton",
                                        command=self.start_compose)
-        self.home_compose.pack(fill="x", pady=5)
+        self.home_compose.pack(side="bottom", fill="x", pady=(16, 0))
+
+        self.home_compose_art.bind("<ButtonPress-1>", lambda _: self.start_compose(), add=True)
+
+        self.appearance.subscribe(self.home, self.paint_library_chrome)
         self.appearance.style_widget(self.home)
+        self.paint_library_chrome(self.appearance.palette)
         self.refresh_recent_files()
+
+    def paint_open_library_button(self, palette):
+        if not hasattr(self, "open_library_button") or not self.open_library_button.winfo_exists():
+            return
+        outer = palette["surface"]
+        base_fill = palette["accent"]
+        fg = palette["accent_text"]
+        if self.open_library_hovered:
+            rgb = tuple(int(base_fill[i:i + 2], 16) for i in (1, 3, 5))
+            mix = 255 if self.appearance.name != "Light" else 255
+            delta = 0.16 if self.appearance.name == "Light" else 0.18
+            fill = "#" + "".join(f"{min(255, round(c + (mix - c) * delta)):02x}" for c in rgb)
+        else:
+            fill = base_fill
+        key = ("plus_square", outer, fill, fg)
+        if key not in self.library_home_icons:
+            self.library_home_icons[key] = rounded_plus_button(self.root, outer, fill, fg, size=42, radius=10)
+        icon = self.library_home_icons[key]
+        self.open_library_button.configure(
+            image=icon,
+            bg=outer,
+            activebackground=outer,
+        )
+
+    def paint_library_chrome(self, palette):
+        if not hasattr(self, "home") or not self.home.winfo_exists():
+            return
+        self.library_header_divider.configure(bg=palette["border"])
+        self.composed_divider.configure(bg=palette["border"])
+        self.library_count_badge.configure(bg=palette["badge"], fg=palette["badge_text"])
+        self.home_compose_card.configure(bg=palette["surface"], highlightbackground=palette["border"])
+        self.home_compose_art.configure(bg=palette["surface"])
+        art_key = ("compose_art", self.appearance.name)
+        if art_key not in self.library_home_icons:
+            self.library_home_icons[art_key] = compose_preview(self.root, palette)
+        self.home_compose_art.configure(image=self.library_home_icons[art_key])
+        self.paint_open_library_button(palette)
+        style = ttk.Style(self.root)
+        compose_fg = style.lookup("ComposeMode.TButton", "foreground") or palette["text"]
+        icon_key = ("piano", compose_fg)
+        if icon_key not in self.library_home_icons:
+            self.library_home_icons[icon_key] = sidebar_icon(self.root, "piano", compose_fg)
+        self.home_compose.configure(image=self.library_home_icons[icon_key], compound="left")
+        self.paint_library_cards(palette)
+
+    def update_library_scrollregion(self):
+        if not hasattr(self, "library_canvas"):
+            return
+        width = max(1, self.library_canvas.winfo_width())
+        height = max(1, self.recent_list.winfo_reqheight())
+        region = (0, 0, width, height)
+        if self.library_canvas.cget("scrollregion") != " ".join(map(str, region)):
+            self.library_canvas.configure(scrollregion=region)
+
+    def bind_library_wheel(self, widget):
+        tags = widget.bindtags()
+        canvas_tag = str(self.library_canvas)
+        if canvas_tag not in tags:
+            widget.bindtags((*tags, canvas_tag))
+        for child in widget.winfo_children():
+            self.bind_library_wheel(child)
 
     @staticmethod
     def is_temporary_composition(path):
         return any(parent.name.startswith("cantatio-piano-") for parent in Path(path).parents)
 
+    def is_composed_file(self, path):
+        if not path:
+            return False
+        resolved = str(Path(path).resolve())
+        if resolved in self.composed_files or path in self.composed_files:
+            return True
+        try:
+            return self.compositions_dir.resolve() in Path(resolved).parents
+        except OSError:
+            return False
+
     def persist_recent_files(self):
         temporary = None
         try:
-            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.library_file.parent,
-                                    delete=False) as output:
-                temporary = Path(output.name)
-                data = (self.recent_files if self.library_metadata is None
-                        else {**self.library_metadata, "files": self.recent_files})
-                json.dump(data, output, ensure_ascii=False, indent=2)
+            temporary = self.library_file.with_name(f".{self.library_file.name}.{os.getpid()}.tmp")
+            if self.library_metadata is None and not self.composed_files:
+                data = self.recent_files
+            else:
+                data = {**(self.library_metadata or {}), "files": self.recent_files}
+                if self.composed_files or (self.library_metadata and "composed" in self.library_metadata):
+                    data["composed"] = self.composed_files
+            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
             temporary.replace(self.library_file)
             temporary = None
             return True
@@ -217,36 +477,734 @@ class MusicApp:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def refresh_recent_files(self):
-        for child in self.recent_list.winfo_children():
-            child.destroy()
-        self.recent_files = list(dict.fromkeys(
-            p for p in self.recent_files if Path(p).is_file() and not self.is_temporary_composition(p)
-        ))[:20]
-        self.recent_list.pack_configure(expand=bool(self.recent_files),
-                                        fill="both" if self.recent_files else "x")
-        if not self.recent_files:
-            tk.Label(self.recent_list, text="Your opened scores will appear here.", bg="white",
-                     fg=self.COLORS["muted"]).pack(anchor="w")
-        for path in self.recent_files:
-            ttk.Button(self.recent_list, text=Path(path).name,
-                       command=lambda p=path: self.load_from_library(p)).pack(fill="x", pady=2)
-        self.appearance.style_widget(self.recent_list)
-        self.home_practice.configure(state="normal" if self.sheet else "disabled")
-        practice = (self.sheet or {}).get("practice", {})
-        ready = bool(practice.get("notes") and practice.get("systems"))
-        self.home_falling.configure(state="normal" if ready else "disabled")
+    def library_placeholder_image(self, suffix):
+        key = suffix.lower()
+        if key not in self.placeholder_thumbnails:
+            from PIL import ImageTk
 
-    def remember_score(self, path):
-        if not path or self.is_temporary_composition(path):
+            image = placeholder_thumbnail(THUMB_WIDTH, THUMB_HEIGHT, suffix=key)
+            self.placeholder_thumbnails[key] = ImageTk.PhotoImage(image, master=self.root)
+        return self.placeholder_thumbnails[key]
+
+    def library_thumbnail_photo(self, path):
+        if path in self.library_thumbnail_images:
+            return self.library_thumbnail_images[path]
+        image = self.library_thumbnails.get(path)
+        if image is None:
+            image = load_cached_thumbnail(path, self.thumbnail_cache_dir)
+            if image is not None:
+                self.library_thumbnails[path] = image
+        if image is not None:
+            from PIL import ImageTk
+
+            photo = ImageTk.PhotoImage(image, master=self.root)
+            self.library_thumbnail_images[path] = photo
+            return photo
+        self.request_library_thumbnail(path)
+        return self.library_placeholder_image(Path(path).suffix)
+
+    def request_library_thumbnail(self, path):
+        if path in self.pending_thumbnails or path in self.library_thumbnails:
+            return
+        self.pending_thumbnails.add(path)
+        if self.thumbnail_worker is None:
+            self.thumbnail_queue = SimpleQueue()
+            queue = self.thumbnail_queue
+            results = self.thumbnail_results
+            stop = self.thumbnail_stop
+
+            def run_thumbnails():
+                while not stop.is_set():
+                    item = queue.get()
+                    if item is None or stop.is_set():
+                        break
+                    target_path, cache_dir = item
+                    try:
+                        image = render_first_page_thumbnail(target_path, cache_dir, THUMB_WIDTH, THUMB_HEIGHT)
+                    except Exception:
+                        image = None
+                    if not stop.is_set():
+                        results.put((target_path, image))
+
+            self.thumbnail_worker = threading.Thread(target=run_thumbnails, daemon=True)
+            self.thumbnail_worker.start()
+        self.thumbnail_queue.put((path, self.thumbnail_cache_dir))
+
+    def set_library_thumbnail(self, path, image):
+        from PIL import ImageTk
+
+        self.library_thumbnails[path] = image
+        photo = ImageTk.PhotoImage(image, master=self.root)
+        self.library_thumbnail_images[path] = photo
+        card = self.library_cards.get(path)
+        if card is not None and card["preview"].winfo_exists():
+            card["preview"].configure(image=photo)
+
+    def poll_library_thumbnails(self):
+        while True:
+            try:
+                path, image = self.thumbnail_results.get_nowait()
+            except Empty:
+                break
+            self.pending_thumbnails.discard(path)
+            if image is not None:
+                self.set_library_thumbnail(path, image)
+
+    @staticmethod
+    def fit_card_title(text, font_obj, max_width, max_lines=2):
+        """Wrap text into at most max_lines within max_width, adding an ellipsis if truncated."""
+        if font_obj.measure(text) <= max_width:
+            return text
+        lines = []
+        remaining = text.strip()
+        while remaining and len(lines) < max_lines:
+            if len(lines) == max_lines - 1:
+                if font_obj.measure(remaining) <= max_width:
+                    lines.append(remaining)
+                else:
+                    cut = remaining
+                    while cut and font_obj.measure(cut.rstrip() + "…") > max_width:
+                        cut = cut[:-1]
+                    lines.append((cut.rstrip() or remaining[:1]) + "…")
+                remaining = ""
+                break
+            if font_obj.measure(remaining) <= max_width:
+                lines.append(remaining)
+                remaining = ""
+                break
+            # Find the longest prefix that fits on this line, preferring a space break.
+            end = len(remaining)
+            while end > 1 and font_obj.measure(remaining[:end]) > max_width:
+                end -= 1
+            split = remaining.rfind(" ", 1, end + 1)
+            if split > 0:
+                lines.append(remaining[:split].rstrip())
+                remaining = remaining[split:].lstrip()
+            else:
+                lines.append(remaining[:end])
+                remaining = remaining[end:].lstrip()
+        return "\n".join(lines)
+
+    def _card_font_metrics(self, font_spec):
+        cached = self._card_font_cache.get(font_spec)
+        if cached is None:
+            font_obj = tkfont.Font(root=self.root, font=font_spec)
+            cached = (font_obj, font_obj.metrics("linespace") * 2 + 2)
+            self._card_font_cache[font_spec] = cached
+        return cached
+
+    def set_hovered_library_card(self, path):
+        if self.hovered_library_card == path:
+            return
+        previous_path = self.hovered_library_card
+        self.hovered_library_card = path
+        for target_path in (previous_path, path):
+            if target_path is None:
+                continue
+            card = self.library_cards.get(target_path)
+            if card is not None and card["frame"].winfo_exists():
+                self.paint_library_card(card)
+
+    def _pointer_inside_widget(self, widget):
+        if not widget.winfo_exists() or not widget.winfo_ismapped():
+            return False
+        px, py = self.root.winfo_pointerxy()
+        x1, y1 = widget.winfo_rootx(), widget.winfo_rooty()
+        return x1 <= px < x1 + widget.winfo_width() and y1 <= py < y1 + widget.winfo_height()
+
+    def on_library_canvas_leave(self, event=None):
+        if self.hovered_library_card is None:
+            return
+        card = self.library_cards.get(self.hovered_library_card)
+        if card is None or not self._pointer_inside_widget(card["frame"]):
+            self.set_hovered_library_card(None)
+
+    def paint_library_card(self, card, palette=None):
+        p = palette or self.appearance.palette
+        active = self.library_dropdown_path == card["path"]
+        hovered = self.hovered_library_card == card["path"]
+        font_spec = str(card["title"].cget("font"))
+        bg = p["hover"] if (hovered or active) else (p["workspace"] if self.appearance.name == "Light" else p["button"])
+        border = p["accent"] if (active or hovered) else p["border"]
+        shadow = p["border"] if self.appearance.name == "Light" else p["header"]
+        state = (self.appearance.name, bg, border, shadow, active, font_spec)
+        if card.get("_visual_state") == state:
+            return
+        prev_font = card.get("_visual_state", (None,) * 6)[5]
+        card["_visual_state"] = state
+        card["frame"].configure(bg=bg, highlightbackground=border, highlightcolor=border)
+        card["paper_shadow"].configure(bg=shadow)
+        card["paper"].configure(bg="#ffffff", highlightbackground=p["border"])
+        card["preview"].configure(bg="#ffffff")
+        card["footer"].configure(bg=bg)
+        card["title_slot"].configure(bg=bg)
+        if prev_font != font_spec:
+            font_obj, fixed_height = self._card_font_metrics(font_spec)
+            if int(card["title_slot"].cget("height")) != fixed_height:
+                card["title_slot"].configure(height=fixed_height)
+            title_key = (font_spec, card["raw_title"])
+            fitted = self._card_title_cache.get(title_key)
+            if fitted is None:
+                fitted = self.fit_card_title(card["raw_title"], font_obj, THUMB_WIDTH, max_lines=2)
+                self._card_title_cache[title_key] = fitted
+            if card["title"].cget("text") != fitted:
+                card["title"].configure(text=fitted)
+        card["title"].configure(bg=bg, fg=p["text"])
+        card["meta"].configure(bg=bg)
+        card["badge"].configure(bg=p["badge"] if active else p["surface"],
+                                fg=p["badge_text"] if active else p["muted"])
+
+    def paint_library_cards(self, palette=None):
+        p = palette or self.appearance.palette
+        for card in self.library_cards.values():
+            if card["frame"].winfo_exists():
+                self.paint_library_card(card, p)
+
+    def library_grid_columns(self, count, available):
+        card_step = THUMB_WIDTH + 42
+        return max(1, (available + 16) // card_step)
+
+    def _layout_section_grid(self, grid_frame, paths, columns, section_name):
+        for col in range(max(columns + 2, 7)):
+            grid_frame.grid_columnconfigure(col, weight=0, minsize=0)
+        grid_frame.grid_columnconfigure(columns, weight=1, minsize=0)
+        for index, path in enumerate(paths):
+            card = self.library_cards.get(path)
+            if card is None:
+                continue
+            row, col = divmod(index, columns)
+            card["grid_row"] = row * 2
+            card["grid_col"] = col
+            pad_bottom = (
+                4 if (self.library_dropdown_section == section_name and self.library_dropdown_row == row * 2)
+                else 16
+            )
+            card["frame"].grid(row=row * 2, column=col, padx=(0, 16), pady=(0, pad_bottom), sticky="n")
+
+    def layout_library_cards(self, width=None):
+        if not self.library_cards:
+            self.library_columns = 0
+            return
+        available = width if width and width > 1 else self.library_canvas.winfo_width()
+        if available <= 1:
+            available = 680
+        columns = self.library_grid_columns(len(self.library_cards), available)
+        if columns == self.library_columns and all(card["frame"].grid_info() for card in self.library_cards.values()):
+            return
+        self.library_columns = columns
+        self._layout_section_grid(self.recent_grid, self.recent_files, columns, "recent")
+        self._layout_section_grid(self.composed_grid, self.composed_files, columns, "composed")
+        if self.library_dropdown is not None and self.library_dropdown_path in self.library_cards:
+            active_card = self.library_cards[self.library_dropdown_path]
+            self.library_dropdown_row = active_card["grid_row"]
+            self.library_dropdown_section = active_card["section"]
+            for c in self.library_cards.values():
+                if c["section"] == self.library_dropdown_section:
+                    c["frame"].grid_configure(pady=(0, 4 if c["grid_row"] == self.library_dropdown_row else 16))
+            self.library_dropdown.grid(
+                row=self.library_dropdown_row + 1,
+                column=0,
+                columnspan=columns + 1,
+                sticky="ew",
+                padx=(0, 16),
+                pady=(0, 16),
+            )
+            if hasattr(self.library_dropdown, "redraw_pointer"):
+                self.root.after_idle(self.library_dropdown.redraw_pointer)
+
+    def create_library_card(self, path, parent_grid, section):
+        photo = self.library_thumbnail_photo(path)
+        frame = tk.Frame(parent_grid, cursor="hand2", padx=10, pady=10, highlightthickness=1)
+        paper_shadow = tk.Frame(frame, padx=0, pady=0, highlightthickness=0, cursor="hand2")
+        paper_shadow.pack()
+        paper = tk.Frame(paper_shadow, bg="#ffffff", highlightthickness=1)
+        paper.pack(padx=(0, 2), pady=(0, 2))
+        preview = tk.Label(paper, image=photo, bg="#ffffff", borderwidth=0, highlightthickness=0, cursor="hand2")
+        preview.pack()
+
+        footer = tk.Frame(frame, cursor="hand2")
+        footer.pack(fill="x", pady=(9, 0))
+        raw_title = Path(path).name
+        title_slot = tk.Frame(footer, height=34, cursor="hand2")
+        title_slot.pack(fill="x")
+        title_slot.pack_propagate(False)
+        title = tk.Label(title_slot, text=raw_title, font=(UI_FONT, 9, "bold"),
+                         anchor="nw", justify="left", cursor="hand2")
+        title.pack(fill="both", expand=True)
+
+        meta = tk.Frame(footer, cursor="hand2")
+        meta.pack(fill="x", pady=(6, 0))
+        suffix = Path(path).suffix.lower()
+        ext = {".musicxml": "XML", ".xml": "XML", ".mxl": "MXL", ".mid": "MIDI", ".midi": "MIDI"}.get(
+            suffix, suffix.lstrip(".").upper()[:5] or "SCORE"
+        )
+        badge = tk.Label(meta, text=ext, font=(UI_FONT, 7, "bold"), padx=6, pady=1, cursor="hand2")
+        badge.pack(side="left")
+
+        card = {
+            "path": path,
+            "section": section,
+            "grid_frame": parent_grid,
+            "raw_title": raw_title,
+            "frame": frame,
+            "paper_shadow": paper_shadow,
+            "paper": paper,
+            "preview": preview,
+            "footer": footer,
+            "title_slot": title_slot,
+            "title": title,
+            "meta": meta,
+            "badge": badge,
+        }
+        frame._score_path = path
+
+        def on_enter(event=None):
+            self.set_hovered_library_card(path)
+
+        def on_leave(event=None):
+            if self.hovered_library_card == path and not self._pointer_inside_widget(frame):
+                self.set_hovered_library_card(None)
+
+        def on_click(event=None):
+            self.open_library_dropdown(path, frame)
+
+        frame.bind("<Leave>", on_leave, add=True)
+        for widget in (frame, paper_shadow, paper, preview, footer, title_slot, title, meta, badge):
+            widget.bind("<Enter>", on_enter, add=True)
+            widget.bind("<ButtonPress-1>", on_click, add=True)
+        self.bind_library_wheel(frame)
+        self.paint_library_card(card)
+        return card
+
+    def refresh_recent_files(self):
+        self.close_library_dropdown()
+        self.set_hovered_library_card(None)
+        composed = list(dict.fromkeys(
+            p for p in self.composed_files if Path(p).is_file() and not self.is_temporary_composition(p)
+        ))[:20]
+        composed_set = set(composed)
+        recent = list(dict.fromkeys(
+            p for p in self.recent_files
+            if Path(p).is_file() and not self.is_temporary_composition(p) and p not in composed_set
+        ))[:20]
+        self.recent_files = recent
+        self.composed_files = composed
+        all_files = [*recent, *composed]
+        valid = set(all_files)
+        for stale in list(self.library_thumbnail_images):
+            if stale not in valid:
+                del self.library_thumbnail_images[stale]
+        if hasattr(self, "library_count_badge"):
+            count = len(all_files)
+            if count:
+                label = f"{count} score{'s' if count != 1 else ''}"
+                if self.library_count_badge.cget("text") != label:
+                    self.library_count_badge.configure(text=label)
+                if not self.library_count_badge.winfo_manager():
+                    self.library_count_badge.pack(side="left", padx=(10, 0), pady=(4, 0))
+            elif self.library_count_badge.winfo_manager():
+                self.library_count_badge.pack_forget()
+        same_cards = (
+            bool(all_files)
+            and list(self.library_cards) == all_files
+            and all(
+                card["frame"].winfo_exists()
+                and card["section"] == ("composed" if path in composed_set else "recent")
+                for path, card in self.library_cards.items()
+            )
+        )
+        if same_cards:
+            self.paint_library_cards()
+        else:
+            for grid_frame in (self.recent_grid, self.composed_grid):
+                for child in grid_frame.winfo_children():
+                    child.destroy()
+            self.library_cards.clear()
+            self.library_columns = 0
+            if not recent:
+                empty = tk.Frame(self.recent_grid, bg="white", pady=14)
+                empty.grid(row=0, column=0, sticky="w")
+                tk.Label(empty, text="Your opened scores will appear here.", bg="white",
+                         fg=self.COLORS["muted"], font=(UI_FONT, 10)).pack(anchor="w")
+            else:
+                for path in recent:
+                    self.library_cards[path] = self.create_library_card(path, self.recent_grid, "recent")
+            if not composed:
+                empty_c = tk.Frame(self.composed_grid, bg="white", pady=14)
+                empty_c.grid(row=0, column=0, sticky="w")
+                tk.Label(empty_c, text="Your composed pieces will appear here.", bg="white",
+                         fg=self.COLORS["muted"], font=(UI_FONT, 10)).pack(anchor="w")
+            else:
+                for path in composed:
+                    self.library_cards[path] = self.create_library_card(path, self.composed_grid, "composed")
+            if self.library_cards:
+                self.layout_library_cards()
+            self.appearance.style_widget(self.recent_list)
+            self.paint_library_cards()
+            self.update_library_scrollregion()
+
+    def open_library_dropdown(self, path, anchor):
+        if self.library_dropdown is not None and self.library_dropdown_path == path:
+            self.close_library_dropdown()
+            return
+        card = self.library_cards.get(path)
+        if card is None or not card["frame"].winfo_exists():
+            return
+        # Clicking another card in the same section & row keeps the existing dropdown bar
+        # and smoothly slides only the pointer arrow and active card highlight.
+        if (self.library_dropdown is not None and self.library_dropdown.winfo_exists()
+                and card.get("section") == self.library_dropdown_section
+                and card.get("grid_row") == self.library_dropdown_row):
+            previous = self.library_cards.get(self.library_dropdown_path)
+            self.library_dropdown_path = path
+            self.library_dropdown_anchor = card["frame"]
+            if previous is not None and previous["frame"].winfo_exists():
+                self.paint_library_card(previous)
+            self.paint_library_card(card)
+            self.library_dropdown.move_pointer_to(card["frame"], animate=True)
+            return
+
+        self.close_library_dropdown()
+        self.library_dropdown_path = path
+        self.library_dropdown_anchor = card["frame"]
+        self.library_dropdown_row = card.get("grid_row", 0)
+        self.library_dropdown_section = card["section"]
+        target_grid = card["grid_frame"]
+        p = self.appearance.palette
+
+        # Tighten bottom gap on the active card row so the arrow sits right under the clicked card.
+        for c in self.library_cards.values():
+            if (c["frame"].winfo_exists() and c["section"] == self.library_dropdown_section
+                    and c.get("grid_row") == self.library_dropdown_row):
+                c["frame"].grid_configure(pady=(0, 4))
+
+        menu = self.library_dropdown = tk.Frame(
+            target_grid,
+            bg=p["surface"],
+            padx=0,
+            pady=0,
+            highlightthickness=0,
+        )
+        pointer = tk.Canvas(menu, height=10, bg=p["surface"], highlightthickness=0, borderwidth=0)
+        pointer.pack(fill="x")
+        bar = tk.Frame(
+            menu,
+            bg=p["hover"],
+            padx=10,
+            pady=10,
+            highlightthickness=1,
+            highlightbackground=p["accent"],
+            highlightcolor=p["accent"],
+        )
+        bar.pack(fill="x")
+        bar.grid_columnconfigure(0, weight=1, uniform="library_drop_mode")
+        bar.grid_columnconfigure(1, weight=1, uniform="library_drop_mode")
+        bar.grid_columnconfigure(2, weight=0)
+
+        menu.mode_buttons = {}
+        options = (
+            (0, "practice", "Practice mode", "match", "CardPractice.TButton"),
+            (1, "falling", "Falling notes", "falling", "CardFalling.TButton"),
+        )
+        for col, mode, label, icon_name, style_name in options:
+            button = ttk.Button(
+                bar,
+                text=label,
+                style=style_name,
+                command=lambda m=mode: self.choose_library_mode(self.library_dropdown_path, m),
+            )
+            button.grid(row=0, column=col, sticky="ew", padx=(0, 6) if col == 0 else (6, 6))
+            menu.mode_buttons[mode] = (button, icon_name, style_name)
+
+        delete_button = ttk.Button(
+            bar,
+            text="Delete",
+            style="CardDelete.TButton",
+            command=lambda: self.delete_library_file(self.library_dropdown_path),
+        )
+        delete_button.grid(row=0, column=2, sticky="e", padx=(6, 0))
+        menu.delete_button = delete_button
+        menu.icon_buttons = (*menu.mode_buttons.values(), (delete_button, "trash", "CardDelete.TButton"))
+
+        menu.pointer_x = None
+        pointer_fill = pointer.create_polygon(0, 10, 9, 1, 18, 10, fill=p["hover"], outline="")
+        pointer_edge = pointer.create_line(0, 10, 9, 1, 18, 10, fill=p["accent"], width=1)
+        pointer_state = [p["surface"], p["hover"], p["accent"]]
+
+        def target_pointer_x(target_frame):
+            cx = target_frame.winfo_x() + target_frame.winfo_width() / 2
+            width = pointer.winfo_width()
+            if width > 32:
+                cx = max(16, min(width - 16, cx))
+            return cx
+
+        def draw_pointer_at(cx, palette=None):
+            if not pointer.winfo_exists():
+                return
+            pal = palette or self.appearance.palette
+            menu.pointer_x = cx
+            colors = [pal["surface"], pal["hover"], pal["accent"]]
+            if colors != pointer_state:
+                pointer_state[:] = colors
+                pointer.configure(bg=colors[0])
+                pointer.itemconfigure(pointer_fill, fill=colors[1])
+                pointer.itemconfigure(pointer_edge, fill=colors[2])
+            coords = (cx - 9, 10, cx, 1, cx + 9, 10)
+            pointer.coords(pointer_fill, *coords)
+            pointer.coords(pointer_edge, *coords)
+
+        def redraw_pointer(palette=None):
+            target = self.library_dropdown_anchor
+            if target is None or not target.winfo_exists() or not pointer.winfo_exists():
+                return
+            draw_pointer_at(target_pointer_x(target), palette)
+
+        def move_pointer_to(target_frame, animate=True):
+            if self.library_pointer_job is not None:
+                self.root.after_cancel(self.library_pointer_job)
+                self.library_pointer_job = None
+            if not pointer.winfo_exists() or not target_frame.winfo_exists():
+                return
+            end_x = target_pointer_x(target_frame)
+            start_x = menu.pointer_x if menu.pointer_x is not None else end_x
+            if not animate or abs(end_x - start_x) < 1:
+                draw_pointer_at(end_x)
+                return
+            start_t = monotonic()
+
+            def step_pointer():
+                self.library_pointer_job = None
+                if self.library_dropdown is not menu or not pointer.winfo_exists():
+                    return
+                progress = min(1.0, (monotonic() - start_t) / 0.09)
+                eased = 1.0 - (1.0 - progress) ** 3
+                draw_pointer_at(start_x + (end_x - start_x) * eased)
+                if progress < 1.0:
+                    self.library_pointer_job = self.root.after(16, step_pointer)
+
+            step_pointer()
+
+        menu.redraw_pointer = redraw_pointer
+        menu.move_pointer_to = move_pointer_to
+        pointer.bind("<Configure>", lambda _: redraw_pointer(), add=True)
+
+        def paint_dropdown(palette):
+            if not menu.winfo_exists():
+                return
+            menu.configure(bg=palette["surface"])
+            bar.configure(bg=palette["hover"], highlightbackground=palette["accent"],
+                          highlightcolor=palette["accent"])
+            style = ttk.Style(self.root)
+            for button, icon_name, style_name in menu.icon_buttons:
+                icon_color = style.lookup(style_name, "foreground") or palette["text"]
+                key = (icon_name, icon_color)
+                if key not in self.library_dropdown_icons:
+                    self.library_dropdown_icons[key] = sidebar_icon(self.root, icon_name, icon_color)
+                button.configure(image=self.library_dropdown_icons[key], compound="left")
+            redraw_pointer(palette)
+
+        self.appearance.style_widget(menu)
+        self.appearance.subscribe(menu, paint_dropdown)
+        paint_dropdown(p)
+        self.bind_library_wheel(menu)
+        self.paint_library_card(card)
+
+        # Place full-width dropdown bar cleanly in one layout pass (no grid-reflow stutter).
+        span = max(1, self.library_columns) + 1
+        menu.grid(
+            row=self.library_dropdown_row + 1,
+            column=0,
+            columnspan=span,
+            sticky="ew",
+            padx=(0, 16),
+            pady=(0, 16),
+        )
+        self.root.update_idletasks()
+        redraw_pointer(p)
+        self.update_library_scrollregion()
+        self.ensure_library_card_visible(menu)
+
+    def ensure_library_card_visible(self, target_widget):
+        if not hasattr(self, "library_canvas") or not target_widget.winfo_exists():
+            return
+        region = self.library_canvas.cget("scrollregion").split()
+        if len(region) != 4:
+            return
+        total_h = float(region[3])
+        view_h = self.library_canvas.winfo_height()
+        if total_h <= view_h or view_h <= 1:
+            return
+        widget_bottom = (
+            target_widget.winfo_rooty() - self.recent_list.winfo_rooty()
+            + target_widget.winfo_height() + 12
+        )
+        visible_bottom = self.library_canvas.canvasy(view_h)
+        if widget_bottom > visible_bottom:
+            new_top = max(0.0, widget_bottom - view_h)
+            self.library_canvas.yview_moveto(new_top / total_h)
+
+    def close_library_dropdown(self):
+        if self.library_dropdown_job is not None:
+            self.root.after_cancel(self.library_dropdown_job)
+            self.library_dropdown_job = None
+        if self.library_pointer_job is not None:
+            self.root.after_cancel(self.library_pointer_job)
+            self.library_pointer_job = None
+        if self.library_dropdown is not None:
+            previous_row = self.library_dropdown_row
+            previous_section = self.library_dropdown_section
+            previous_card = self.library_cards.get(self.library_dropdown_path)
+            if self.library_dropdown.winfo_exists():
+                self.library_dropdown.destroy()
+            self.library_dropdown = None
+            self.library_dropdown_path = None
+            self.library_dropdown_anchor = None
+            self.library_dropdown_row = None
+            self.library_dropdown_section = None
+            if previous_row is not None:
+                for c in self.library_cards.values():
+                    if (c["frame"].winfo_exists() and c["section"] == previous_section
+                            and c.get("grid_row") == previous_row):
+                        c["frame"].grid_configure(pady=(0, 16))
+            if previous_card is not None and previous_card["frame"].winfo_exists():
+                self.paint_library_card(previous_card)
+            self.update_library_scrollregion()
+
+    def is_managed_composition(self, path):
+        if not path:
+            return False
+        try:
+            return self.compositions_dir.resolve() in Path(path).resolve().parents
+        except OSError:
+            return False
+
+    def delete_selected_library_file(self, event=None):
+        if (self.home.winfo_manager() and self.library_dropdown is not None
+                and self.library_dropdown_path is not None):
+            self.delete_library_file(self.library_dropdown_path)
+            return "break"
+
+    def delete_library_file(self, path):
+        if not path:
+            return False
+        target = Path(path)
+        name = target.name
+        managed = self.is_managed_composition(path)
+        if managed:
+            prompt = (
+                f"Delete '{name}'?\n\n"
+                "This will permanently delete this composed file from your library and disk."
+            )
+            title = "Delete file"
+        else:
+            prompt = (
+                f"Remove '{name}' from your library?\n\n"
+                "The original file on your computer will not be deleted."
+            )
+            title = "Remove from library"
+        if not messagebox.askyesno(title, prompt, parent=self.root):
+            return False
+
+        self.close_library_dropdown()
+        self.set_hovered_library_card(None)
+        resolved = str(target.resolve()) if target.exists() else str(target)
+        matches = {path, str(target), resolved}
+
+        # Remove cached thumbnail while the file's stat info is still available.
+        try:
+            if target.is_file():
+                thumbnail_cache_path(target, self.thumbnail_cache_dir).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        if managed:
+            try:
+                target.unlink(missing_ok=True)
+            except OSError as error:
+                messagebox.showerror("Could not delete file", str(error), parent=self.root)
+                return False
+
+        self.recent_files = [p for p in self.recent_files if p not in matches]
+        self.composed_files = [p for p in self.composed_files if p not in matches]
+        for key in matches:
+            self.library_thumbnails.pop(key, None)
+            self.library_thumbnail_images.pop(key, None)
+            self.pending_thumbnails.discard(key)
+        if self.last_composed_path in matches:
+            self.last_composed_path = None
+
+        if self.opened_score_path in matches or self.score_file in matches:
+            self.cancel_sheet_load()
+            self.sheet = None
+            self.score_file = None
+            self.opened_score_path = None
+            self.recognized_score = None
+            self.pending_library_mode = None
+            self.falling_button.configure(state="disabled")
+            self.export_recognized_button.pack_forget()
+            self.score_name.set("Untitled score")
+            self.document_details.set("Blank piano sheet")
+            self.document_state.set("NO SCORE")
+            self.draw_template()
+
+        saved = self.persist_recent_files()
+        self.refresh_recent_files()
+        if saved:
+            self.library_status.set(
+                f"Deleted {name}." if managed else f"Removed {name} from your library."
+            )
+        return True
+
+    def choose_library_mode(self, path, mode):
+        self.close_library_dropdown()
+        if not Path(path).is_file():
+            self.library_status.set("That file is no longer available. Choose another file.")
+            self.refresh_recent_files()
             return
         resolved = str(Path(path).resolve())
-        self.recent_files = [resolved] + [p for p in self.recent_files if p != resolved]
-        self.recent_files = self.recent_files[:20]
-        self.persist_recent_files()
+        if self.sheet is not None and self.opened_score_path == resolved and self.sheet_job is None:
+            self.launch_library_mode(mode)
+            return
+        self.library_status.set(f"Opening {Path(path).name}…")
+        self.enter_editor()
+        self.load_score(resolved)
+        if self.sheet_job is not None:
+            self.pending_library_mode = mode
+
+    def launch_library_mode(self, mode):
+        if self.sheet is None:
+            return
+        if mode == "practice":
+            self.start_practice()
+        elif mode == "falling":
+            practice = (self.sheet or {}).get("practice", {})
+            if practice.get("notes") and practice.get("systems"):
+                self.start_falling()
+            else:
+                self.enter_editor()
+                self.status.set("This score has no playable notes for Falling notes.")
+        elif mode == "piano":
+            self.start_piano_with_score()
+
+    def remember_score(self, path, *, composed=None):
+        if not path or self.is_temporary_composition(path):
+            return True
+        resolved = str(Path(path).resolve())
+        is_composed = self.is_composed_file(resolved) if composed is None else bool(composed)
+        if is_composed:
+            self.recent_files = [p for p in self.recent_files if p != resolved]
+            self.composed_files = [resolved] + [p for p in self.composed_files if p != resolved]
+            self.composed_files = self.composed_files[:20]
+        else:
+            self.composed_files = [p for p in self.composed_files if p != resolved]
+            self.recent_files = [resolved] + [p for p in self.recent_files if p != resolved]
+            self.recent_files = self.recent_files[:20]
+        saved = self.persist_recent_files()
         self.refresh_recent_files()
+        return saved
 
     def load_from_library(self, path):
+        self.close_library_dropdown()
         if Path(path).is_file():
             self.library_status.set(f"Opening {Path(path).name}…")
             self.load_score(path)
@@ -255,6 +1213,7 @@ class MusicApp:
             self.refresh_recent_files()
 
     def open_library_file(self):
+        self.close_library_dropdown()
         path = filedialog.askopenfilename(parent=self.root, title="Choose a score file",
             filetypes=[("Scores, PDFs, and images", " ".join(
                 f"*{s}" for s in sorted(SCORE_SUFFIXES | SCAN_SUFFIXES))), ("All files", "*.*")])
@@ -262,6 +1221,10 @@ class MusicApp:
             self.load_from_library(path)
 
     def show_library(self):
+        self.close_library_dropdown()
+        self.set_hovered_library_card(None)
+        self.pending_library_mode = None
+        get_measure_hover(self.canvas).set_clickable(False)
         if self.active_page == "match" and self.match_window is not None:
             self.match_window.stop()
             self.close_match_panel()
@@ -269,7 +1232,10 @@ class MusicApp:
             self.falling_panel.destroy()
             self.falling_panel = None
         if self.piano_panel is not None:
+            if self.piano_panel.recording:
+                self.piano_panel.finish_recording()
             self.close_piano()
+            self.piano_panel.close_midi()
         self.home.pack(fill="both", expand=True)
         self.page_host.pack_forget()
         self.document_sidebar.pack_forget()
@@ -359,8 +1325,12 @@ class MusicApp:
             self.information_panel = None
 
     def enter_editor(self):
+        self.close_library_dropdown()
+        self.set_hovered_library_card(None)
         self.home.pack_forget()
         self.sidebar.pack_forget()
+        if self.sidebar in self.sidebar_resize_handles:
+            self.sidebar_resize_handles[self.sidebar].pack_forget()
         self.page_host.pack(side="left", fill="both", expand=True)
         self.document_sidebar.pack(side="right", fill="y")
         if self.falling_panel is None or not self.falling_panel.winfo_exists():
@@ -380,6 +1350,14 @@ class MusicApp:
         if self.sheet is not None:
             self.enter_editor()
             self.open_falling_notes()
+
+    def start_piano_with_score(self):
+        if self.falling_panel is not None and self.falling_panel.winfo_exists():
+            self.falling_panel.destroy()
+            self.falling_panel = None
+        self.enter_editor()
+        if self.piano_flyout is None or not self.piano_flyout.winfo_manager():
+            self.toggle_piano()
 
     def start_compose(self):
         if self.falling_panel is not None and self.falling_panel.winfo_exists():
@@ -546,6 +1524,7 @@ class MusicApp:
             handle = tk.Frame(panel.master, width=handle_width, cursor="sb_h_double_arrow",
                               highlightthickness=0, borderwidth=0)
             handle.pack(side=panel.pack_info()["side"], fill="y", before=before)
+            self.sidebar_resize_handles[panel] = handle
             self.appearance.subscribe(handle, lambda palette, h=handle: h.configure(bg=palette["border"]))
             drag = []
 
@@ -610,6 +1589,7 @@ class MusicApp:
             self.canvas.bind(sequence, self.zoom_score_wheel)
         self.canvas.bind("<Configure>", self.schedule_center_score, add=True)
         self.canvas.bind("<Configure>", self.reposition_workspace_flyouts, add=True)
+        self.canvas.bind("<ButtonPress-1>", self.on_score_canvas_click, add=True)
         self.import_error = ImportErrorBanner(workspace)
         self.loading_overlay = LoadingOverlay(workspace)
 
@@ -642,6 +1622,38 @@ class MusicApp:
             self.resize_pending = None
         self.center_score(keep_center=(sum(x_view) / 2, sum(y_view) / 2))
 
+    def measure_start_quarter(self, region):
+        onsets = getattr(self.canvas, "score_onsets", ())
+        qstamp = region.get("qstamp")
+        if qstamp is not None:
+            if not onsets:
+                return float(qstamp)
+            idx = bisect_left(onsets, float(qstamp) - 1e-3)
+            return float(onsets[min(max(0, idx), len(onsets) - 1)])
+        x1, y1, x2, y2 = region["bounds"]
+        positions = getattr(self.canvas, "score_note_positions", {})
+        in_bar = [
+            onset for onset, coords in positions.items()
+            if any(x1 <= nx <= x2 and y1 - 12 <= ny <= y2 + 12 for nx, ny in coords)
+        ]
+        if in_bar:
+            return float(min(in_bar))
+        return float(onsets[0]) if onsets else None
+
+    def on_score_canvas_click(self, event):
+        if (self.active_page != "match" or self.match_window is None
+                or self.sheet is None or self.live_notes is not None):
+            return
+        hover = get_measure_hover(self.canvas)
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        index, region = hover.region_at(x, y)
+        if region is None:
+            return
+        quarter = self.measure_start_quarter(region)
+        if quarter is not None:
+            measure_number = region.get("number", index + 1)
+            self.match_window.seek_to_quarter(quarter, measure_number=measure_number)
+
     def pause_score_follow(self):
         if self.active_page == "match":
             self.match_window.auto_follow.set(False)
@@ -650,6 +1662,7 @@ class MusicApp:
         if self.sheet is not None and self.live_notes is None:
             draw_sheet(self.canvas, self.sheet, self.COLORS["ink"], zoom=self.score_zoom / 100,
                        prepared=prepared)
+            get_measure_hover(self.canvas).set_clickable(self.active_page == "match")
             if self.active_page == "match":
                 self.match_window.redraw_pointer()
             self.canvas.itemconfigure("document_title", fill=self.appearance.palette["text"])
@@ -838,6 +1851,8 @@ class MusicApp:
         self.import_error.hide()
         self.sheet = None
         self.score_file = None
+        self.opened_score_path = None
+        self.pending_library_mode = None
         self.falling_button.configure(state="disabled")
         self.recognized_score = None
         self.export_recognized_button.pack_forget()
@@ -939,9 +1954,11 @@ class MusicApp:
 
     def fail_score_load(self, message):
         filename = Path(self.pending_score).name if self.pending_score else "Selected score"
+        self.pending_library_mode = None
         self.cancel_sheet_load()
         self.document_state.set("LOAD FAILED")
         self.status.set(f"Could not load score: {message}")
+        self.library_status.set(f"Could not load {filename}: {message}")
         self.import_error.show(f"{filename}\n\n{message}", self.open_score)
 
     def cancel_sheet_load(self):
@@ -959,12 +1976,17 @@ class MusicApp:
         self.document_state.set("READY" if self.sheet else "NO SCORE")
 
     def cancel_loading(self):
+        self.pending_library_mode = None
         self.cancel_sheet_load()
         self.status.set("Loading cancelled. Your previous score is unchanged.")
+        self.library_status.set("Loading cancelled.")
 
     def escape_loading(self, event=None):
         if self.loading_overlay.active:
             self.cancel_loading()
+            return "break"
+        if self.library_dropdown is not None:
+            self.close_library_dropdown()
             return "break"
         if self.information_panel is not None:
             self.close_information()
@@ -980,6 +2002,7 @@ class MusicApp:
             return "break"
 
     def poll_sheet(self):
+        launch_mode = None
         try:
             if self.pending_import is not None:
                 work, sheet, width = self.pending_import
@@ -988,9 +2011,12 @@ class MusicApp:
                     if width == current_width:
                         self.finish_score_import(sheet, work.result())
                         self.cancel_sheet_load()
+                        launch_mode = self.pending_library_mode
+                        self.pending_library_mode = None
                     else:
                         self.pending_import = (self.prepare_score_raster(sheet, current_width), sheet, current_width)
             elif self.sheet_job is not None:
+                completed = False
                 for kind, value in self.sheet_job.poll():
                     if kind == "progress":
                         self.loading_overlay.update_progress(value)
@@ -1000,15 +2026,28 @@ class MusicApp:
                             self.pending_import = (self.prepare_score_raster(value, width), value, width)
                         else:
                             self.finish_score_import(value)
+                            completed = True
                     elif kind == "error":
                         self.fail_score_load(value)
                         break
                 if self.sheet_job is not None and self.sheet_job.terminal and self.pending_import is None:
                     self.cancel_sheet_load()
+                    if completed:
+                        launch_mode = self.pending_library_mode
+                        self.pending_library_mode = None
         except Exception as error:
             self.fail_score_load(str(error))
+        if launch_mode is not None:
+            self.launch_library_mode(launch_mode)
         self.poll_score_raster()
-        self.sheet_poll = self.root.after(50, self.poll_sheet)
+        self.poll_library_thumbnails()
+        busy = (
+            self.pending_import is not None
+            or self.sheet_job is not None
+            or self.pending_raster is not None
+            or bool(self.pending_thumbnails)
+        )
+        self.sheet_poll = self.root.after(50 if busy else 150, self.poll_sheet)
 
     def finish_score_import(self, sheet, prepared=None):
         opened_path = self.pending_score
@@ -1017,8 +2056,19 @@ class MusicApp:
         self.sheet = sheet
         self.recognized_score = self.pending_recognized_score
         self.score_file = self.recognized_score or self.pending_score
-        self.remember_score(opened_path)
-        self.library_status.set(f"{Path(opened_path).name} is ready. Choose a mode.")
+        self.opened_score_path = str(Path(opened_path).resolve()) if opened_path else None
+        if (self.opened_score_path and not self.is_temporary_composition(self.opened_score_path)
+                and sheet.get("pages") and "png" in sheet["pages"][0]):
+            try:
+                thumb = save_thumbnail_from_png(
+                    self.opened_score_path, sheet["pages"][0]["png"], self.thumbnail_cache_dir
+                )
+                self.set_library_thumbnail(self.opened_score_path, thumb)
+            except Exception:
+                pass
+        saved = self.remember_score(opened_path)
+        if saved and opened_path:
+            self.library_status.set(f"{Path(opened_path).name} is ready. Choose a mode.")
         self.score_name.set(Path(self.pending_score).name)
         pages = len(sheet["pages"])
         self.document_details.set(
@@ -1052,6 +2102,9 @@ class MusicApp:
                 self.root.after_cancel(self.resize_finish)
             if self.raster_executor is not None:
                 self.raster_executor.shutdown(wait=False, cancel_futures=True)
+            self.thumbnail_stop.set()
+            if self.thumbnail_queue is not None:
+                self.thumbnail_queue.put(None)
             self.score_drop.disable()
             for job in self.entry_animations.values():
                 self.root.after_cancel(job)
@@ -1060,6 +2113,10 @@ class MusicApp:
                 self.root.after_cancel(self.live_timer)
             if self.resize_pending is not None:
                 self.root.after_cancel(self.resize_pending)
+            if self.library_dropdown_job is not None:
+                self.root.after_cancel(self.library_dropdown_job)
+            if self.library_pointer_job is not None:
+                self.root.after_cancel(self.library_pointer_job)
             self.root.after_cancel(self.sheet_poll)
             if self.sheet_job is not None:
                 self.sheet_job.close()
@@ -1091,6 +2148,9 @@ class MusicApp:
                 self.animate_entry(page, lambda offset: page.pack_configure(pady=(offset, 0)))
         if name == "match":
             self.match_window.redraw_pointer(follow=True)
+        get_measure_hover(self.canvas).set_clickable(
+            name == "match" and self.sheet is not None and self.live_notes is None
+        )
         if self.active_page != name:
             self.active_page = name
             self.update_sidebar_selection()
@@ -1135,6 +2195,8 @@ class MusicApp:
         self.falling_panel.pack(fill="both", expand=True)
 
     def open_settings(self):
+        self.close_library_dropdown()
+        self.set_hovered_library_card(None)
         from_home = self.home.winfo_manager() == "pack"
         if from_home:
             self.settings_return = "home"
@@ -1239,6 +2301,16 @@ class MusicApp:
         )
 
     def dismiss_workspace_flyouts(self, event):
+        if self.library_dropdown is not None:
+            target = event.widget
+            inside = False
+            while target is not None:
+                if target in (self.library_dropdown, self.library_dropdown_anchor):
+                    inside = True
+                    break
+                target = target.master
+            if not inside:
+                self.close_library_dropdown()
         if self.information_panel is not None:
             target = event.widget
             while target is not None:
@@ -1370,6 +2442,17 @@ class MusicApp:
                 self.canvas.yview_moveto((top - 32) * scale / height)
         self.live_timer = self.root.after(30, self.advance_live_piano)
 
+    def next_composition_path(self):
+        """Return a fresh persistent MusicXML path under ~/.cantatio-compositions."""
+        self.compositions_dir.mkdir(parents=True, exist_ok=True)
+        index = max(1, self.piano_take + 1)
+        while True:
+            candidate = self.compositions_dir / f"Composition {index}.musicxml"
+            if not candidate.exists():
+                self.piano_take = index
+                return candidate
+            index += 1
+
     def load_piano_recording(self, data):
         if self.live_timer is not None:
             self.root.after_cancel(self.live_timer)
@@ -1384,11 +2467,17 @@ class MusicApp:
             self.draw_template()
             return
         try:
-            if self.piano_directory is None:
-                self.piano_directory = TemporaryDirectory(prefix="cantatio-piano-")
-            self.piano_take += 1
-            path = Path(self.piano_directory.name) / f"Piano recording {self.piano_take}.musicxml"
-            path.write_bytes(data)
+            try:
+                path = self.next_composition_path()
+                path.write_bytes(data)
+                self.last_composed_path = str(path.resolve())
+            except OSError:
+                if self.piano_directory is None:
+                    self.piano_directory = TemporaryDirectory(prefix="cantatio-piano-")
+                self.piano_take += 1
+                path = Path(self.piano_directory.name) / f"Piano recording {self.piano_take}.musicxml"
+                path.write_bytes(data)
+                self.last_composed_path = None
         except OSError as error:
             self.status.set(f"Could not preview the recording: {error}")
             return
@@ -1403,9 +2492,9 @@ class MusicApp:
         except OSError as error:
             messagebox.showerror("Could not read MusicXML", str(error), parent=self.root)
             return
-        self.save_sheet(data, f"{Path(self.score_name.get()).stem}.musicxml")
+        self.save_sheet(data, f"{Path(self.score_name.get()).stem}.musicxml", composed=False)
 
-    def save_sheet(self, data, initialfile="Piano recording.musicxml"):
+    def save_sheet(self, data, initialfile="Piano recording.musicxml", *, composed=None):
         filename = filedialog.asksaveasfilename(
             parent=self.root, title="Save MusicXML", initialfile=initialfile,
             defaultextension=".musicxml", filetypes=[("MusicXML score", "*.musicxml *.xml")],
@@ -1415,12 +2504,36 @@ class MusicApp:
         target = Path(filename)
         temporary = None
         try:
-            with NamedTemporaryFile(dir=target.parent, delete=False) as output:
-                temporary = Path(output.name)
-                output.write(data)
+            temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+            temporary.write_bytes(data)
             temporary.replace(target)
             temporary = None
-            self.status.set(f"Saved {target.name}")
+            resolved = str(target.resolve())
+            if composed is None:
+                composed = bool(
+                    self.last_composed_path
+                    or (self.piano_panel is not None and self.piano_panel.recording_xml is data)
+                )
+            # If saving the just-composed take under a custom name, replace the
+            # auto-saved entry in Composed Music so there is no duplicate card.
+            if self.last_composed_path and self.last_composed_path != resolved:
+                self.recent_files = [p for p in self.recent_files if p != self.last_composed_path]
+                self.composed_files = [p for p in self.composed_files if p != self.last_composed_path]
+                if self.last_composed_path in self.library_thumbnails:
+                    thumb = self.library_thumbnails.pop(self.last_composed_path)
+                    self.library_thumbnails[resolved] = thumb
+                self.last_composed_path = None
+            if self.sheet is not None and self.sheet.get("pages") and "png" in self.sheet["pages"][0]:
+                try:
+                    thumb = save_thumbnail_from_png(resolved, self.sheet["pages"][0]["png"], self.thumbnail_cache_dir)
+                    self.set_library_thumbnail(resolved, thumb)
+                except Exception:
+                    pass
+            self.score_file = resolved
+            self.opened_score_path = resolved
+            self.score_name.set(target.name)
+            self.remember_score(resolved, composed=composed)
+            self.status.set(f"Saved {target.name} and added to your library.")
         except OSError as error:
             messagebox.showerror("Could not save MusicXML", str(error), parent=self.root)
         finally:

@@ -27,6 +27,8 @@ class MatchWorkspace(tk.Frame):
         self.beat = None
         self.quarter = None
         self.quarter_time = None
+        self.start_quarter = 0.0
+        self.selected_start = False
         self.wrong_note = False
         self.live_note_check = False
         self.midi_tracking = False
@@ -45,6 +47,7 @@ class MatchWorkspace(tk.Frame):
         self.bind("<Map>", self.sync_preview, add=True)
         self.bind("<Unmap>", lambda _: self.preview.close(), add=True)
         self.position = tk.StringVar(value="Beat — | Elapsed 00:00")
+        self._last_position = "Beat — | Elapsed 00:00"
         self.auto_follow = tk.BooleanVar(value=True)
         self._build()
         self.loading_overlay = LoadingOverlay(self if score_canvas is not None else self.canvas.master)
@@ -165,6 +168,8 @@ class MatchWorkspace(tk.Frame):
 
     def refresh_and_reset(self):
         self.stop(silent=True)
+        self.start_quarter = 0.0
+        self.selected_start = False
         self._reset_position()
         self.status.set("")
         self.refresh_devices()
@@ -198,6 +203,8 @@ class MatchWorkspace(tk.Frame):
         self.loading_overlay.hide()
         self.score_file = str(Path(path).resolve()) if path else None
         self.notes = []
+        self.start_quarter = 0.0
+        self.selected_start = False
         self._reset_position()
         if not path:
             self.status.set("")
@@ -263,8 +270,13 @@ class MatchWorkspace(tk.Frame):
             options["score_pointer"] = True
         if performance:
             options["performance_file"] = str(performance)
+            self.start_quarter = 0.0
+            self.selected_start = False
         else:
             options["device_name_or_index"] = self.devices.get(self.device.get())
+            options["live_seek"] = True
+            if self.start_quarter:
+                options["start_quarter"] = self.start_quarter
         self.midi_tracking = input_type == "midi"
         self.live_midi = self.midi_tracking and not performance
         if self.live_midi:
@@ -273,7 +285,7 @@ class MatchWorkspace(tk.Frame):
                 options.pop("device_name_or_index")
                 options["computer_keyboard"] = True
         self.live_note_check = self.score_canvas is not None and (self.midi_tracking or not performance)
-        self._reset_position()
+        self._reset_position(keep_start=not performance)
         self.status.set("Starting matching worker...")
         self.preview.close()
         if self._job("match", **options):
@@ -287,8 +299,34 @@ class MatchWorkspace(tk.Frame):
         if message.type == "note_on":
             self.device_status.set(f"Last key: {pitch_name(message.note)}")
 
-    def _reset_position(self):
-        self.beat = self.quarter = None
+    def seek_to_quarter(self, quarter, measure_number=None):
+        """Jump the Practice cursor (and live follower, if active) to the clicked bar."""
+        if quarter is None:
+            return
+        if "match" in self.jobs and not self.live_note_check:
+            return
+        quarter = max(0.0, float(quarter))
+        self.start_quarter = quarter
+        self.selected_start = True
+        self.quarter = quarter
+        self.quarter_time = time.monotonic()
+        self.wrong_note = False
+        self.chord_done = False
+        self.note_marks.clear()
+        if self.score_canvas is not None:
+            self.redraw_pointer(follow=False)
+        if "match" in self.jobs:
+            job = self.jobs["match"]
+            if hasattr(job, "seek"):
+                job.seek(quarter)
+            if measure_number is not None:
+                self.status.set(f"Jumped to bar {measure_number}.")
+        elif measure_number is not None:
+            self.status.set(f"Starting from bar {measure_number}. Press Start live to play from here.")
+
+    def _reset_position(self, keep_start=False):
+        self.beat = None
+        self.quarter = self.start_quarter if (keep_start and self.selected_start) else None
         self.quarter_time = None
         self.wrong_note = False
         self.chord_done = False
@@ -308,8 +346,9 @@ class MatchWorkspace(tk.Frame):
                 and not self.wrong_note and "match" in self.jobs):
             quarter = advance_score_pointer(self.score_canvas, quarter, time.monotonic() - self.quarter_time)
         draw_midi_marks(self.score_canvas, self.note_marks)
+        show_line = (self.midi_tracking or (self.selected_start and "match" not in self.jobs)) and quarter is not None
         draw_score_pointer(self.score_canvas, quarter, follow=follow and self.auto_follow.get(),
-                           wrong=self.wrong_note, midi=self.midi_tracking and quarter is not None,
+                           wrong=self.wrong_note, midi=show_line,
                            chord_done=self.chord_done)
 
     def resume_follow(self):
@@ -426,6 +465,8 @@ class MatchWorkspace(tk.Frame):
                     added, removed = value
                     self.note_marks.difference_update(removed)
                     self.note_marks.update(added)
+                elif kind == "clear_marks":
+                    self.note_marks.clear()
                 elif kind == "chord_done":
                     self.chord_done = value
                 elif kind == "wrong_note":
@@ -472,7 +513,10 @@ class MatchWorkspace(tk.Frame):
     def _update_position(self):
         elapsed = int(time.monotonic() - self.started) if self.started is not None else 0
         beat = f"{self.beat:.2f}" if self.beat is not None else "—"
-        self.position.set(f"Beat {beat} | Elapsed {elapsed // 60:02d}:{elapsed % 60:02d}")
+        text = f"Beat {beat} | Elapsed {elapsed // 60:02d}:{elapsed % 60:02d}"
+        if text != self._last_position:
+            self._last_position = text
+            self.position.set(text)
 
     def _destroy(self, event):
         if event.widget is self:

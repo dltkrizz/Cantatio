@@ -4,6 +4,8 @@ import math
 import re
 import xml.etree.ElementTree as ET
 
+_HOVER_DIM_LUT = tuple(round(v * 0.94) for v in range(256)) * 3
+
 
 def measure_bounds(svg, width, height, note_centers=None):
     root = svg if isinstance(svg, ET.Element) else ET.fromstring(svg)
@@ -72,6 +74,8 @@ class MeasureHover:
         self.pointer = None
         self.pending = None
         self.photos = OrderedDict()
+        self.click_cursor = ""
+        self._cursor_active = False
         canvas.bind("<Motion>", self.motion, add=True)
         canvas.bind("<Leave>", self.leave, add=True)
         canvas.bind("<Destroy>", self.destroy, add=True)
@@ -88,10 +92,28 @@ class MeasureHover:
         self.photos.clear()
         self.regions = regions
 
+    def set_clickable(self, enabled):
+        self.click_cursor = "hand2" if enabled else ""
+        self._sync_cursor(self.active is not None)
+
+    def _sync_cursor(self, over_measure):
+        want = bool(self.click_cursor and over_measure)
+        if want != self._cursor_active:
+            self._cursor_active = want
+            self.canvas.configure(cursor=self.click_cursor if want else "")
+
+    def region_at(self, canvas_x, canvas_y):
+        for index, region in enumerate(self.regions):
+            x1, y1, x2, y2 = region["bounds"]
+            if x1 <= canvas_x < x2 and y1 <= canvas_y < y2:
+                return index, region
+        return None, None
+
     def clear(self):
         self.canvas.delete("measure_hover")
         self.active = None
         self.photo = None
+        self._sync_cursor(False)
 
     def motion(self, event):
         self.pointer = (event.x, event.y)
@@ -110,24 +132,24 @@ class MeasureHover:
         if self.pointer is None:
             return
         x, y = self.canvas.canvasx(self.pointer[0]), self.canvas.canvasy(self.pointer[1])
-        match = next((index for index, region in enumerate(self.regions)
-                      if region["bounds"][0] <= x < region["bounds"][2]
-                      and region["bounds"][1] <= y < region["bounds"][3]), None)
+        match, region = self.region_at(x, y)
         if match == self.active:
+            self._sync_cursor(match is not None)
             return
         self.clear()
         if match is None:
             return
-        region = self.regions[match]
         x1, y1, x2, y2 = region["bounds"]
         if "image" in region:
             if match not in self.photos:
-                from PIL import ImageEnhance, ImageTk
+                from PIL import ImageTk
                 ox, oy = region["origin"]
-                crop = region["image"].crop((x1 - ox, y1 - oy, x2 - ox, y2 - oy)).convert("RGB")
+                crop = region["image"].crop((x1 - ox, y1 - oy, x2 - ox, y2 - oy))
+                if crop.mode != "RGB":
+                    crop = crop.convert("RGB")
                 self.photos[match] = ImageTk.PhotoImage(
-                    ImageEnhance.Brightness(crop).enhance(.94), master=self.canvas)
-                if len(self.photos) > 12:
+                    crop.point(_HOVER_DIM_LUT), master=self.canvas)
+                if len(self.photos) > 64:
                     self.photos.popitem(last=False)
             self.photos.move_to_end(match)
             self.photo = self.photos[match]
@@ -136,6 +158,7 @@ class MeasureHover:
             item = self.canvas.create_rectangle(x1, y1, x2, y2, fill="#e8edf3", outline="", tags="measure_hover")
             self.canvas.tag_lower(item, "staff_line")
         self.active = match
+        self._sync_cursor(True)
         self.canvas.tag_raise("midi_mark")
         self.canvas.tag_raise("score_pointer")
 

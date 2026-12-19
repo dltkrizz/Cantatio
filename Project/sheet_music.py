@@ -82,6 +82,7 @@ def rasterize_pages(toolkit, progress=None, *, include_svg=True, ornaments=None)
             practice_notes.append((onset, length, pitch))
     with tempfile.TemporaryDirectory() as directory:
         fonts = {}
+        measure_number = 0
         for number in range(1, toolkit.getPageCount() + 1):
             if progress:
                 progress({"message": f"Engraving page {number} of {toolkit.getPageCount()}...",
@@ -115,6 +116,11 @@ def rasterize_pages(toolkit, progress=None, *, include_svg=True, ornaments=None)
             from measure_hover import measure_bounds
             centers = {}
             measures = measure_bounds(root, PAGE_WIDTH, height, centers)
+            for measure in measures:
+                measure_number += 1
+                measure["number"] = measure_number
+                if measure["id"] in measure_starts:
+                    measure["qstamp"] = measure_starts[measure["id"]]
             positions = []
             for note, position in centers.items():
                 if note not in onsets:
@@ -160,7 +166,8 @@ def load_sheet(path, progress=None, *, include_svg=True):
     import verovio
 
     path = Path(path)
-    toolkit = verovio.toolkit()
+    toolkit = verovio.toolkit(False)
+    toolkit.setResourcePath(str(Path(verovio.__file__).parent / "data"))
     toolkit.setOptions({
         "pageWidth": 2100,
         "pageHeight": 2970,
@@ -260,6 +267,7 @@ def draw_sheet(canvas, sheet, ink="#17243a", *, zoom=1, prepared=None):
     note_images = {}
     pitch_images = {}
     onset_pages = {}
+    fallback_measure = 0
     for number, (page, image) in enumerate(zip(sheet["pages"], images), 1):
         width, height = page_images[number - 1].size
         ratio = width / page["width"]
@@ -271,9 +279,15 @@ def draw_sheet(canvas, sheet, ink="#17243a", *, zoom=1, prepared=None):
                                width=max(100, width - 120 * ratio), justify="center", font=(UI_FONT, max(12, round(26 * ratio)), "bold"),
                                fill="#17243a", tags="score_title")
         for measure in page.get("measures", []):
+            fallback_measure += 1
             x1, y1, x2, y2 = (round(value * ratio) for value in measure["bounds"])
-            regions.append({"bounds": (left + x1, y + y1, left + x2, y + y2),
-                            "image": page_images[number - 1], "origin": (left, y)})
+            regions.append({
+                "bounds": (left + x1, y + y1, left + x2, y + y2),
+                "image": page_images[number - 1],
+                "origin": (left, y),
+                "number": measure.get("number", fallback_measure),
+                "qstamp": measure.get("qstamp"),
+            })
         for quarter, x, note_y, *dimensions in page.get("note_positions", ()):
             px, py = round(x * ratio), round(note_y * ratio)
             position = (left + x * ratio, y + note_y * ratio)
