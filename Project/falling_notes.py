@@ -1,5 +1,6 @@
 """Piano rhythm practice window for an already engraved score."""
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 import math
 from queue import Empty, SimpleQueue
@@ -32,8 +33,66 @@ class ScoreStrip(tk.Canvas):
         self.starts = [s["start"] for s in self.systems]
         self.layout = None
         self.sources = {}
+        self._prepared = {}
+        self._prefetch = None
+        self._executor = ThreadPoolExecutor(max_workers=1)
         self.quarter = 0
         self.bind("<Configure>", lambda _: self.show(self.quarter))
+        self.bind("<Destroy>", self._on_destroy, add=True)
+
+    def _on_destroy(self, event):
+        if event.widget is self and self._executor is not None:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+            self._executor = None
+
+    def _source_image(self, page_index):
+        source = self.sources.get(page_index)
+        if source is None:
+            page = self.sheet["pages"][page_index]
+            cached_pil = page.get("_pil")
+            if cached_pil is not None:
+                source = cached_pil
+            else:
+                with Image.open(BytesIO(page["png"])) as image:
+                    source = image.convert("RGB")
+                page["_pil"] = source
+            self.sources[page_index] = source
+        return source
+
+    def _build_strip_data(self, i, w, h):
+        crops = []
+        for system in self.systems[i:i+2]:
+            page = self.sheet["pages"][system["page"]]
+            source = self._source_image(system["page"])
+            x1, y1, x2, y2 = system["bounds"]
+            left, top = max(0, x1-18), max(0, y1-28)
+            right, bottom = min(page["width"], x2+18), min(page["height"], y2+28)
+            sx, sy = source.width/page["width"], source.height/page["height"]
+            crop = source.crop((round(left*sx), round(top*sy), round(right*sx), round(bottom*sy)))
+            crops.append((system, crop, left, top, right-left, bottom-top))
+        total_h = sum(row[5] for row in crops)
+        widest = max(row[4] for row in crops)
+        scale = min((w-20)/widest, (h-18)/total_h, 2.2)
+        resized = []
+        for system, crop, left, top, crop_w, crop_h in crops:
+            size = max(1, round(crop_w*scale)), max(1, round(crop_h*scale))
+            img = crop.resize(size, Image.Resampling.BILINEAR, reducing_gap=2.0)
+            resized.append((system, img, left, top, crop_h, size))
+        return total_h, scale, resized
+
+    def _schedule_prefetch(self, next_i, w, h):
+        if self._executor is None or next_i >= len(self.systems):
+            return
+        key = (next_i, w, h)
+        if key in self._prepared:
+            return
+        if self._prefetch is not None and self._prefetch[0] == key:
+            return
+        try:
+            future = self._executor.submit(self._build_strip_data, next_i, w, h)
+            self._prefetch = (key, future)
+        except RuntimeError:
+            pass
 
     def show(self, quarter):
         self.quarter = quarter
@@ -43,29 +102,25 @@ class ScoreStrip(tk.Canvas):
         w, h = self.winfo_width(), self.winfo_height()
         if min(w, h) < 8:
             return
-        if self.layout != (i, w, h):
-            crops = []
-            for system in self.systems[i:i+2]:
-                page = self.sheet["pages"][system["page"]]
-                if system["page"] not in self.sources:
-                    with Image.open(BytesIO(page["png"])) as image:
-                        self.sources[system["page"]] = image.convert("RGB")
-                source = self.sources[system["page"]]
-                x1, y1, x2, y2 = system["bounds"]
-                left, top = max(0, x1-18), max(0, y1-28)
-                right, bottom = min(page["width"], x2+18), min(page["height"], y2+28)
-                sx, sy = source.width/page["width"], source.height/page["height"]
-                crop = source.crop((round(left*sx), round(top*sy), round(right*sx), round(bottom*sy)))
-                crops.append((system, crop, left, top, right-left, bottom-top))
-            total_h = sum(row[5] for row in crops)
-            widest = max(row[4] for row in crops)
-            scale = min((w-20)/widest, (h-18)/total_h, 2.2)
+        key = (i, w, h)
+        if self.layout != key:
+            data = self._prepared.get(key)
+            if data is None and self._prefetch is not None and self._prefetch[0] == key:
+                try:
+                    data = self._prefetch[1].result(timeout=0.05)
+                except Exception:
+                    data = None
+            if data is None:
+                data = self._build_strip_data(i, w, h)
+            if len(self._prepared) > 6:
+                self._prepared.clear()
+            self._prepared[key] = data
+            total_h, scale, resized = data
             self.delete("all")
             self.photos = []
             y = (h-total_h*scale)/2
-            for index, (system, crop, left, top, crop_w, crop_h) in enumerate(crops):
-                size = max(1, round(crop_w*scale)), max(1, round(crop_h*scale))
-                photo = ImageTk.PhotoImage(crop.resize(size, Image.Resampling.LANCZOS), master=self)
+            for index, (system, img, left, top, crop_h, size) in enumerate(resized):
+                photo = ImageTk.PhotoImage(img, master=self)
                 self.photos.append(photo)
                 x = (w-size[0])/2
                 self.create_image(x, y, image=photo, anchor="nw")
@@ -82,7 +137,8 @@ class ScoreStrip(tk.Canvas):
                 y += size[1]
             self.cursor = self.create_line(0, 0, 0, h, fill="#118878", width=3)
             self._last_cursor_x = None
-            self.layout = (i, w, h)
+            self.layout = key
+            self._schedule_prefetch(i + 1, w, h)
         times, xs, left, scale, offset_x, cursor_top, cursor_bottom = self.cursor_layout
         j = max(0, bisect_right(times, quarter)-1)
         x = xs[j]
@@ -104,6 +160,7 @@ class FallingRoll(tk.Canvas):
         self.piano_keys = {}
         self.active = set()
         self.bar_items = {}
+        self._had_feedback = False
         self.bind("<Configure>", lambda _: self.layout_keys())
 
     def layout_keys(self):
@@ -138,7 +195,9 @@ class FallingRoll(tk.Canvas):
         self.visible = []
         self.bar_items.clear()
         self.delete("moving")
-        self.delete("feedback")
+        if self._had_feedback:
+            self.delete("feedback")
+            self._had_feedback = False
         for p in self.active:
             self.itemconfigure(self.piano_keys[p][2], fill=self.piano_keys[p][3])
         self.active.clear()
@@ -186,7 +245,9 @@ class FallingRoll(tk.Canvas):
                 if prev_color != color:
                     self.itemconfigure(item, fill=color)
                     self.bar_items[i] = (item, color)
-        self.delete("feedback")
+        if self._had_feedback:
+            self.delete("feedback")
+            self._had_feedback = False
         if feedback:
             canvas_w = self.winfo_width()
             for index, (at, p, grade) in enumerate(feedback):
@@ -195,6 +256,7 @@ class FallingRoll(tk.Canvas):
                     x = min(max(32, (a+b)/2), canvas_w-32)
                     self.create_text(x, line-16-(now-at)*30-(index%3)*15, text=grade,
                                      fill=GRADE_COLORS[grade], font=(UI_FONT, 10, "bold"), tags="feedback")
+            self._had_feedback = True
 
 
 class FallingNotes(tk.Frame):
@@ -380,6 +442,7 @@ class FallingNotes(tk.Frame):
         self.feedback = []
         self.roll.reset()
         self._last_tick_status = None
+        self._next_frame = monotonic()
         self.controls(True)
         self.tick()
 
@@ -429,7 +492,11 @@ class FallingNotes(tk.Frame):
         if now > game.end:
             self.finish()
         else:
-            self.timer = self.after(16, self.tick)
+            step = 1 / 60
+            current = monotonic()
+            self._next_frame = max(current, self._next_frame + step)
+            delay = max(1, round((self._next_frame - current) * 1000))
+            self.timer = self.after(delay, self.tick)
 
     def release_devices(self):
         if self.port is not None:
@@ -454,14 +521,19 @@ class FallingNotes(tk.Frame):
         counts = self.game.counts
         self.stop()
         self.status.set("Performance complete")
+        total = sum(counts.values())
+        accuracy = round(((counts["Perfect"] + counts["Good"] * 0.7) / total) * 100) if total else 100
         self.result = ttk.Frame(self.roll, padding=(32, 20))
         self.result.place(relx=.5, rely=.45, anchor="center")
         ttk.Label(self.result, text="Results", font=(UI_FONT, 18, "bold")).grid(
-            row=0, column=0, columnspan=3, pady=(0, 12))
+            row=0, column=0, columnspan=3, pady=(0, 8))
+        ttk.Label(self.result, text=f"Accuracy {accuracy}%", font=(UI_FONT, 11, "bold")).grid(
+            row=1, column=0, columnspan=3, pady=(0, 12))
         for col, (grade, count) in enumerate(counts.items()):
-            ttk.Label(self.result, text=str(count), font=(UI_FONT, 20, "bold")).grid(row=1, column=col, padx=16)
-            ttk.Label(self.result, text=grade).grid(row=2, column=col, padx=16)
-        ttk.Button(self.result, text="Play again", command=self.start).grid(row=3, column=0, columnspan=3, pady=(14, 0))
+            ttk.Label(self.result, text=str(count), font=(UI_FONT, 20, "bold")).grid(row=2, column=col, padx=16)
+            ttk.Label(self.result, text=grade).grid(row=3, column=col, padx=16)
+        ttk.Button(self.result, text="Play again", style="Primary.TButton", command=self.start).grid(
+            row=4, column=0, columnspan=3, pady=(14, 0))
 
     def on_destroy(self, event):
         if event.widget is self:

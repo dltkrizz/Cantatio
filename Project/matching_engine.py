@@ -1,10 +1,11 @@
 """Isolated score following jobs; no Tk or device imports at startup."""
 from bisect import bisect_left
+from collections import OrderedDict
 import math
 import multiprocessing as mp
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Thread
+from threading import Event, Lock, Thread
 import time
 
 SCORE_SUFFIXES = {".musicxml", ".xml", ".mxl", ".mid", ".midi"}
@@ -469,22 +470,135 @@ class MidiDeviceScan:
         self.terminal = True
 
 
+_SHEET_CACHE: OrderedDict = OrderedDict()
+_SCORE_NOTES_CACHE: OrderedDict = OrderedDict()
+_CACHE_LOCK = Lock()
+
+
+def _file_cache_key(path):
+    resolved = Path(path).resolve()
+    stat = resolved.stat()
+    return str(resolved), stat.st_mtime_ns, stat.st_size
+
+
+def load_notes_cached(path):
+    try:
+        key = _file_cache_key(path)
+    except OSError:
+        return load_notes(path)
+    with _CACHE_LOCK:
+        cached = _SCORE_NOTES_CACHE.get(key)
+        if cached is not None:
+            _SCORE_NOTES_CACHE.move_to_end(key)
+            return list(cached)
+    notes = load_notes(path)
+    with _CACHE_LOCK:
+        _SCORE_NOTES_CACHE[key] = list(notes)
+        if len(_SCORE_NOTES_CACHE) > 24:
+            _SCORE_NOTES_CACHE.popitem(last=False)
+    return notes
+
+
+def load_sheet_cached(path, progress=None):
+    from sheet_music import load_sheet
+
+    try:
+        key = _file_cache_key(path)
+    except OSError:
+        return load_sheet(path, include_svg=False, progress=progress)
+    with _CACHE_LOCK:
+        cached = _SHEET_CACHE.get(key)
+        if cached is not None:
+            _SHEET_CACHE.move_to_end(key)
+            if progress:
+                total = max(1, len(cached.get("pages", ())))
+                progress({"message": "Loaded from cache", "completed": total, "total": total})
+            return cached
+    sheet = load_sheet(path, include_svg=False, progress=progress)
+    with _CACHE_LOCK:
+        _SHEET_CACHE[key] = sheet
+        if len(_SHEET_CACHE) > 10:
+            _SHEET_CACHE.popitem(last=False)
+    return sheet
+
+
+class _QueueConnection:
+    """In-process Pipe stand-in for zero-latency background thread workers."""
+    def __init__(self, queue, cancelled):
+        self._queue = queue
+        self._cancelled = cancelled
+
+    def send(self, event):
+        if not self._cancelled.is_set():
+            self._queue.put(event)
+
+    def close(self):
+        pass
+
+
+class _StoppablePort:
+    """Wrap a mido/keyboard port so thread workers exit promptly on close()."""
+    def __init__(self, inner, cancelled):
+        self._inner = inner
+        self._cancelled = cancelled
+
+    @property
+    def closed(self):
+        return self._cancelled.is_set() or getattr(self._inner, "closed", False)
+
+    @property
+    def name(self):
+        return getattr(self._inner, "name", "")
+
+    def iter_pending(self):
+        if self.closed:
+            return ()
+        return self._inner.iter_pending()
+
+    def __enter__(self):
+        if hasattr(self._inner, "__enter__"):
+            self._inner.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        if hasattr(self._inner, "__exit__"):
+            return self._inner.__exit__(*args)
+        return False
+
+
 class Job:
-    """A fresh pipe per run avoids stale updates after restart."""
+    """Fast in-process threads for sheet/score/live-MIDI, subprocesses for scan/audio."""
     def __init__(self, kind, **options):
-        context = mp.get_context("spawn")
+        self.terminal = False
+        self._thread = None
+        self._queue = None
+        self._thread_cancel = None
+        self.process = None
+        self.connection = None
+        self.cancelled = None
         self.sound_enabled = None
+        self.keyboard_events = None
+        self.control_events = None
+
+        use_thread = (
+            kind in {"sheet", "score"}
+            or (kind == "match" and options.get("input_type") == "midi"
+                and not options.get("performance_file"))
+        )
+        if use_thread:
+            self._init_thread_job(kind, options)
+            return
+
+        context = mp.get_context("spawn")
         if "play_sound" in options:
             self.sound_enabled = context.Event()
             self.set_sound(options["play_sound"])
             options["play_sound"] = self.sound_enabled
         self.connection, sender = context.Pipe(duplex=False)
         self.cancelled = context.Event() if kind == "scan" else None
-        self.keyboard_events = None
         if options.pop("computer_keyboard", False):
             self.keyboard_events = context.Queue()
             options["keyboard_events"] = self.keyboard_events
-        self.control_events = None
         if options.pop("live_seek", False):
             self.control_events = context.Queue()
             options["control_events"] = self.control_events
@@ -500,9 +614,122 @@ class Job:
             raise
         finally:
             sender.close()
-        self.terminal = False
+
+    def _init_thread_job(self, kind, options):
+        self._queue = SimpleQueue()
+        self._thread_cancel = Event()
+        if "play_sound" in options:
+            self.sound_enabled = Event()
+            self.set_sound(options["play_sound"])
+            options["play_sound"] = self.sound_enabled
+        if options.pop("computer_keyboard", False):
+            self.keyboard_events = SimpleQueue()
+            options["keyboard_events"] = self.keyboard_events
+        if options.pop("live_seek", False):
+            self.control_events = SimpleQueue()
+            options["control_events"] = self.control_events
+        conn = _QueueConnection(self._queue, self._thread_cancel)
+
+        def target():
+            try:
+                if kind == "sheet":
+                    def progress(value):
+                        conn.send(("progress", value))
+                    conn.send(("sheet", load_sheet_cached(options["path"], progress=progress)))
+                elif kind == "score":
+                    conn.send(("score", load_notes_cached(options["path"])))
+                else:
+                    validate_match(options["score_file"], options["input_type"], options.get("performance_file"))
+                    score_pointer = options.pop("score_pointer", False)
+                    midi_options = {k: v for k, v in options.items() if k != "input_type"}
+                    self._run_live_midi(conn, score_pointer=score_pointer, **midi_options)
+            except Exception as error:
+                if not self._thread_cancel.is_set():
+                    conn.send(("error", error_message(error)))
+
+        self._thread = Thread(target=target, daemon=True)
+        self._thread.start()
+
+    def _run_live_midi(self, connection, score_file, device_name_or_index=None,
+                       score_pointer=True, play_sound=None, keyboard_events=None,
+                       start_quarter=None, control_events=None):
+        import mido
+        from midi_follow import MidiFollower, pitch_name
+
+        # Reuse cached Verovio/Partitura notes when available; fallback to load_score_part.
+        part = load_score_part(score_file)
+        chords = {}
+        for note in part.note_array():
+            chords.setdefault(float(note["onset_beat"]), set()).add(int(note["pitch"]))
+        if not chords:
+            raise ValueError("This score contains no pitched notes to match.")
+        beats = sorted(chords)
+        follower = MidiFollower(chords[b] for b in beats)
+        beat_to_time, quarter_map = part.inv_beat_map, part.quarter_map
+        origin = quarter_map(part.first_point.t)
+        quarters = [float(quarter_map(beat_to_time(b)) - origin) for b in beats]
+        positions = quarters if score_pointer else beats
+        prompt = ""
+
+        def display_marks(marks):
+            return [(positions[i], pitch, kind) for i, pitch, kind in sorted(marks)]
+
+        def seek_to(target_quarter):
+            idx = onset_index_for_quarter(quarters, target_quarter)
+            follower.seek(idx)
+            connection.send(("clear_marks", None))
+            connection.send(("wrong_note", False))
+            connection.send(("chord_done", False))
+            connection.send(("quarter", quarters[idx]))
+            connection.send(("beat", beats[idx]))
+            if prompt:
+                connection.send(("status", prompt))
+
+        def poll_control():
+            target = drain_seek(control_events)
+            if target is not None:
+                seek_to(target)
+                return True
+            return False
+
+        def match_pitch(pitch):
+            step, added, removed, finished = follower.press(pitch)
+            if added or removed:
+                connection.send(("note_marks", (display_marks(added), display_marks(removed))))
+            connection.send(("wrong_note", step.wrong))
+            connection.send(("chord_done", follower.next_index > step.onset))
+            connection.send(("quarter", quarters[step.onset]))
+            connection.send(("beat", beats[step.onset]))
+            connection.send(("status", f"Unexpected {pitch_name(pitch)}." if step.wrong else prompt))
+            return beats[step.onset] if finished else None
+
+        if keyboard_events is not None:
+            prompt = "Listening to computer keyboard."
+            connection.send(("status", prompt))
+            if start_quarter is not None and start_quarter > 0:
+                seek_to(start_quarter)
+            port = _StoppablePort(KeyboardMidiPort(keyboard_events), self._thread_cancel)
+            result = listen_with_piano(port, play_sound, connection, match_pitch, on_poll=poll_control)
+        else:
+            ports = mido.get_input_names()
+            if not ports:
+                raise ValueError("No MIDI input ports found. Connect a keyboard and click Refresh.")
+            with mido.open_input(device_name_or_index or ports[0]) as raw_port:
+                prompt = f"Listening to {raw_port.name}."
+                connection.send(("status", prompt))
+                if start_quarter is not None and start_quarter > 0:
+                    seek_to(start_quarter)
+                port = _StoppablePort(raw_port, self._thread_cancel)
+                result = listen_with_piano(
+                    port, play_sound if play_sound is not None else Event(),
+                    connection, match_pitch, on_poll=poll_control,
+                )
+        if not self._thread_cancel.is_set():
+            connection.send(("complete", result))
 
     def set_sound(self, enabled):
+        if self.sound_enabled is None:
+            return
         if enabled:
             self.sound_enabled.set()
         else:
@@ -516,6 +743,18 @@ class Job:
                 pass
 
     def poll(self):
+        if self._queue is not None:
+            events = []
+            for _ in range(200):
+                try:
+                    event = self._queue.get_nowait()
+                except Empty:
+                    break
+                events.append(event)
+                if event[0] in {"sheet", "score", "devices", "complete", "error"}:
+                    self.terminal = True
+            return events
+
         events = []
         try:
             for _ in range(200):
@@ -544,6 +783,10 @@ class Job:
         return events
 
     def close(self):
+        if self._thread is not None:
+            self._thread_cancel.set()
+            self.terminal = True
+            return
         if self.cancelled is not None and self.process.is_alive():
             self.cancelled.set()
             self.process.join(timeout=0.2)

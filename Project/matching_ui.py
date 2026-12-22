@@ -508,7 +508,8 @@ class MatchWorkspace(tk.Frame):
             self._update_position()
             if self.score_canvas is not None and self.quarter_time is not None and not self.live_note_check:
                 self.redraw_pointer(follow=True)
-        self.after_id = self.after(50, self._poll)
+        interval = 16 if self.jobs else 120
+        self.after_id = self.after(interval, self._poll)
 
     def _update_position(self):
         elapsed = int(time.monotonic() - self.started) if self.started is not None else 0

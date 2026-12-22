@@ -1,11 +1,13 @@
 from ui_fonts import UI_FONT
 """Engrave original score notation with Verovio and display complete pages."""
 from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from io import BytesIO
 import base64
 from pathlib import Path
 import re
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 from xml.dom import minidom
 import zipfile
@@ -13,6 +15,8 @@ from midi_follow import pitch_name
 from ornaments import index_ornaments
 
 PAGE_WIDTH = 960
+_RASTER_CACHE = OrderedDict()
+_RASTER_CACHE_LOCK = threading.Lock()
 
 
 def read_musicxml(path):
@@ -233,11 +237,30 @@ def draw_page_shadow(canvas, left, top, right, bottom):
 def prepare_sheet_images(sheet, width):
     from PIL import Image
 
+    cache_key = (id(sheet), int(width))
+    with _RASTER_CACHE_LOCK:
+        cached = _RASTER_CACHE.get(cache_key)
+        if cached is not None:
+            _RASTER_CACHE.move_to_end(cache_key)
+            return cached
+
     images = []
     for page in sheet["pages"]:
-        with Image.open(BytesIO(page["png"])) as source:
-            height = max(1, round(page["height"] * width / page["width"]))
+        source = page.get("_pil")
+        if source is None:
+            with Image.open(BytesIO(page["png"])) as decoded:
+                source = decoded.convert("RGB")
+            page["_pil"] = source
+        height = max(1, round(page["height"] * width / page["width"]))
+        if source.size == (width, height):
+            images.append(source)
+        else:
             images.append(source.resize((width, height), Image.Resampling.LANCZOS, reducing_gap=2.0))
+
+    with _RASTER_CACHE_LOCK:
+        _RASTER_CACHE[cache_key] = images
+        if len(_RASTER_CACHE) > 8:
+            _RASTER_CACHE.popitem(last=False)
     return images
 
 
@@ -259,6 +282,8 @@ def draw_sheet(canvas, sheet, ink="#17243a", *, zoom=1, prepared=None):
     hover = get_measure_hover(canvas)
     hover.set_regions([])
     canvas.delete("all")
+    canvas._score_pointer_bar = None
+    canvas._score_pointer_key = None
     canvas._score_images = images
     y = 28
     regions = []
@@ -445,9 +470,10 @@ def draw_midi_marks(canvas, marks):
 def draw_score_pointer(canvas, quarter, follow=False, wrong=False, midi=False, chord_done=False):
     from PIL import Image, ImageTk
 
-    canvas.delete("score_pointer")
     onsets = getattr(canvas, "score_onsets", ())
     if not onsets:
+        canvas.delete("score_pointer")
+        canvas._score_pointer_bar = None
         return
     tracking = quarter is not None
     if quarter is None:
@@ -479,11 +505,23 @@ def draw_score_pointer(canvas, quarter, follow=False, wrong=False, midi=False, c
     if cached[0] != key:
         photo = ImageTk.PhotoImage(Image.new("RGBA", size, color), master=canvas)
         canvas.score_bar_image = (key, photo)
-    canvas.create_image(x - size[0] / 2, top, image=canvas.score_bar_image[1],
-                        anchor="nw", tags="score_pointer")
+
+    # Reuse the existing cursor bar item with canvas.coords() to eliminate redraw flicker.
+    canvas.delete("score_pointer_wrong")
+    bar_item = getattr(canvas, "_score_pointer_bar", None)
+    bar_x = x - size[0] / 2
+    if bar_item is not None and canvas.type(bar_item) == "image" and getattr(canvas, "_score_pointer_key", None) == key:
+        canvas.coords(bar_item, bar_x, top)
+    else:
+        canvas.delete("score_pointer")
+        bar_item = canvas.create_image(bar_x, top, image=canvas.score_bar_image[1],
+                                       anchor="nw", tags="score_pointer")
+        canvas._score_pointer_bar = bar_item
+        canvas._score_pointer_key = key
     if wrong and not midi:
         for note_x, note_y, photo in _red_note_images(canvas, onset):
-            canvas.create_image(note_x, note_y, image=photo, anchor="nw", tags="score_pointer")
+            canvas.create_image(note_x, note_y, image=photo, anchor="nw",
+                                tags=("score_pointer", "score_pointer_wrong"))
     if follow:
         y = (top + bottom) / 2
         start_x, start, end_x, end = map(float, canvas.cget("scrollregion").split())

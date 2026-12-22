@@ -1,3 +1,25 @@
+if __name__ == "__main__":
+    import os as _os
+    import subprocess as _subprocess
+    import sys as _sys
+    from pathlib import Path as _Path
+    _base = _Path(__file__).resolve().parent
+    for _venv in (".venv312", ".venv-midi"):
+        _py = _base / _venv / "Scripts" / "python.exe"
+        if _py.is_file():
+            if _Path(_sys.executable).resolve() != _py.resolve() and not _os.environ.get("CANTATIO_RELAUNCHED"):
+                _env = dict(_os.environ, CANTATIO_RELAUNCHED="1")
+                raise SystemExit(_subprocess.call([str(_py), str(_Path(__file__).resolve()), *_sys.argv[1:]], env=_env))
+            break
+    if "--tkinter" not in _sys.argv:
+        import multiprocessing as _mp
+        _mp.freeze_support()
+        if str(_base) not in _sys.path:
+            _sys.path.insert(0, str(_base))
+        from cantatio_web import launch as _launch_web
+        _launch_web()
+        raise SystemExit(0)
+
 from ui_fonts import UI_FONT
 from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor
@@ -1737,13 +1759,13 @@ class MusicApp:
         if self.live_resize_active:
             if self.resize_finish is not None:
                 self.root.after_cancel(self.resize_finish)
-                self.resize_finish = self.root.after(120, self.commit_resize_layout)
+                self.resize_finish = self.root.after(65, self.commit_resize_layout)
             return
         if event.width == self.render_width:
             return
         if self.resize_pending is not None:
             self.root.after_cancel(self.resize_pending)
-        self.resize_pending = self.root.after(120, self.center_score)
+        self.resize_pending = self.root.after(65, self.center_score)
 
     def begin_live_resize(self, event):
         self.live_resize_active = True
@@ -1761,7 +1783,7 @@ class MusicApp:
             self.render_width = None
 
     def finish_live_resize(self):
-        self.resize_finish = self.root.after(120, self.commit_resize_layout)
+        self.resize_finish = self.root.after(65, self.commit_resize_layout)
 
     def commit_resize_layout(self):
         self.resize_finish = None
@@ -2047,7 +2069,7 @@ class MusicApp:
             or self.pending_raster is not None
             or bool(self.pending_thumbnails)
         )
-        self.sheet_poll = self.root.after(50 if busy else 150, self.poll_sheet)
+        self.sheet_poll = self.root.after(16 if busy else 200, self.poll_sheet)
 
     def finish_score_import(self, sheet, prepared=None):
         opened_path = self.pending_score

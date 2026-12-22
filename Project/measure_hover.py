@@ -103,9 +103,14 @@ class MeasureHover:
             self.canvas.configure(cursor=self.click_cursor if want else "")
 
     def region_at(self, canvas_x, canvas_y):
-        for index, region in enumerate(self.regions):
+        if self.active is not None and self.active < len(self.regions):
+            region = self.regions[self.active]
             x1, y1, x2, y2 = region["bounds"]
             if x1 <= canvas_x < x2 and y1 <= canvas_y < y2:
+                return self.active, region
+        for index, region in enumerate(self.regions):
+            x1, y1, x2, y2 = region["bounds"]
+            if y1 <= canvas_y < y2 and x1 <= canvas_x < x2:
                 return index, region
         return None, None
 
@@ -159,8 +164,10 @@ class MeasureHover:
             self.canvas.tag_lower(item, "staff_line")
         self.active = match
         self._sync_cursor(True)
-        self.canvas.tag_raise("midi_mark")
-        self.canvas.tag_raise("score_pointer")
+        if self.canvas.find_withtag("midi_mark"):
+            self.canvas.tag_raise("midi_mark")
+        if self.canvas.find_withtag("score_pointer"):
+            self.canvas.tag_raise("score_pointer")
 
     def destroy(self, event):
         if event.widget is self.canvas and self.pending is not None:

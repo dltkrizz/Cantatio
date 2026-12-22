@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="Midnight" data-size="Medium">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cantatio | Music Workspace</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Smooth Startup Splash -->
+  <div id="splashScreen" class="splash-screen">
+    <div class="splash-card">
+      <div class="splash-logo">cantatio.</div>
+      <div class="splash-tagline">your music space</div>
+      <div class="progress-track"><div class="progress-bar"></div></div>
+    </div>
+  </div>
+
+  <!-- Top Header Bar -->
+  <header class="topbar">
+    <div class="topbar-left">
+      <button id="btnLogo" class="logo-btn" title="Home">cantatio.</button>
+      <span id="topbarScorePill" class="topbar-pill hidden"></span>
+    </div>
+    <nav class="topbar-actions">
+      <button id="btnHome" class="btn btn-ghost" data-i18n="Home">Home</button>
+      <button id="btnSettings" class="btn btn-ghost" data-i18n="Settings">Settings</button>
+      <button id="btnInfo" class="btn btn-ghost" data-i18n="Information">Information</button>
+    </nav>
+  </header>
+
+  <!-- Main App Shell -->
+  <div class="app-shell">
+    <!-- VIEW 1: LIBRARY HOME -->
+    <section id="viewHome" class="view view-home active">
+      <div class="home-grid">
+        <div class="home-main">
+          <div class="home-header">
+            <div>
+              <div class="title-row">
+                <h1 data-i18n="Your library">Your library</h1>
+                <span id="libraryCountBadge" class="badge hidden">0</span>
+              </div>
+              <p class="muted" data-i18n="Click a score preview to choose Practice mode or Falling notes.">
+                Click a score preview to choose Practice mode or Falling notes.
+              </p>
+            </div>
+            <button id="btnHomeOpen" class="btn btn-primary btn-open-big" title="Open a file (Ctrl+O)">
+              <span class="plus-icon">+</span>
+              <span data-i18n="Open a file">Open a file</span>
+            </button>
+          </div>
+
+          <div class="divider"></div>
+
+          <div class="home-scroll">
+            <div class="section-block">
+              <div class="section-heading" data-i18n="RECENTLY OPENED">RECENTLY OPENED</div>
+              <div id="recentGrid" class="score-grid"></div>
+              <div id="recentEmpty" class="empty-box hidden">
+                <p class="muted" data-i18n="Your opened scores will appear here.">Your opened scores will appear here.</p>
+                <div class="empty-actions">
+                  <button id="btnTrySample" class="btn btn-secondary hidden">Open Sample Score</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="section-block">
+              <div class="section-heading" data-i18n="COMPOSED MUSIC">COMPOSED MUSIC</div>
+              <div id="composedGrid" class="score-grid"></div>
+              <div id="composedEmpty" class="empty-box hidden">
+                <p class="muted" data-i18n="Your composed pieces will appear here.">Your composed pieces will appear here.</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <aside class="home-side">
+          <div id="homeCurrentCard" class="side-card hidden">
+            <div class="section-heading" data-i18n="CURRENT SCORE">CURRENT SCORE</div>
+            <div id="homeCurrentTitle" class="side-card-title"></div>
+            <div id="homeCurrentMeta" class="muted small"></div>
+            <div class="side-card-actions">
+              <button id="btnResumePractice" class="btn btn-mode-practice" data-i18n="Practice mode">Practice mode</button>
+              <button id="btnResumeFalling" class="btn btn-mode-falling" data-i18n="Falling notes">Falling notes</button>
+            </div>
+          </div>
+
+          <div class="side-card compose-hero" id="homeComposeCard">
+            <div class="section-heading" data-i18n="COMPOSE">COMPOSE</div>
+            <div class="compose-art" aria-hidden="true">
+              <div class="mini-staves">
+                <span></span><span></span><span></span><span></span><span></span>
+                <div class="mini-note n1"></div>
+                <div class="mini-note n2"></div>
+                <div class="mini-note n3"></div>
+              </div>
+              <div class="mini-piano">
+                <div class="w"></div><div class="b"></div><div class="w"></div><div class="b"></div>
+                <div class="w"></div><div class="w"></div><div class="b"></div><div class="w"></div>
+                <div class="b"></div><div class="w"></div><div class="b"></div><div class="w"></div>
+              </div>
+            </div>
+            <p class="muted small" data-i18n="Open a score to practice, or start composing any time.">
+              Open a score to practice, or start composing any time.
+            </p>
+            <button id="btnHomeCompose" class="btn btn-mode-compose full-w" data-i18n="Compose Music">Compose Music</button>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- VIEW 2: WORKSPACE -->
+    <section id="viewWorkspace" class="view view-workspace">
+      <aside class="sidebar-left">
+        <div class="sidebar-section-label" data-i18n="Navigation">Navigation</div>
+        <button id="navPractice" class="nav-item" data-mode="practice">
+          <span class="nav-dot dot-practice"></span>
+          <span data-i18n="Practice mode">Practice mode</span>
+        </button>
+        <button id="navFalling" class="nav-item" data-mode="falling">
+          <span class="nav-dot dot-falling"></span>
+          <span data-i18n="Falling notes">Falling notes</span>
+        </button>
+        <button id="navCompose" class="nav-item" data-mode="compose">
+          <span class="nav-dot dot-compose"></span>
+          <span data-i18n="Compose Music">Compose Music</span>
+        </button>
+
+        <div class="divider"></div>
+        <div class="sidebar-section-label" data-i18n="Workspace">Workspace</div>
+        <button id="navOpenScore" class="nav-item">
+          <span class="nav-icon">+</span>
+          <span data-i18n="Open score">Open score</span>
+        </button>
+        <button id="navNewSheet" class="nav-item">
+          <span class="nav-icon">♪</span>
+          <span data-i18n="New sheet">New sheet</span>
+        </button>
+      </aside>
+
+      <main class="stage">
+        <!-- SCORE VIEWER + PRACTICE / COMPOSE DRAWERS -->
+        <div id="stageScore" class="stage-pane active">
+          <div id="practiceDrawer" class="flyout-panel hidden">
+            <div class="flyout-header">
+              <strong data-i18n="Practice mode">Practice mode</strong>
+              <button id="btnClosePractice" class="icon-btn" title="Close">×</button>
+            </div>
+            <div class="control-row">
+              <div class="segmented" id="practiceInputToggle">
+                <button class="seg-btn active" data-input="midi">MIDI</button>
+                <button class="seg-btn" data-input="audio" data-i18n="Audio">Audio</button>
+              </div>
+              <select id="practiceDevice" class="select flex-1"></select>
+              <button id="btnPracticeRefresh" class="btn btn-sm" data-i18n="Refresh">Refresh</button>
+            </div>
+            <div id="practiceDeviceHint" class="muted tiny"></div>
+            <div class="control-row wrap">
+              <button id="btnMatchStart" class="btn btn-primary btn-sm" data-i18n="Start live">Start live</button>
+              <button id="btnMatchFile" class="btn btn-sm" data-i18n="Match file">Match file</button>
+              <button id="btnMatchStop" class="btn btn-danger btn-sm" disabled data-i18n="Stop">Stop</button>
+            </div>
+            <div class="control-row wrap checks">
+              <label class="check-label">
+                <input type="checkbox" id="chkFollow" checked />
+                <span data-i18n="Follow position">Follow position</span>
+              </label>
+              <label class="check-label">
+                <input type="checkbox" id="chkPracticeSound" checked />
+                <span data-i18n="Play piano sound">Play piano sound</span>
+              </label>
+            </div>
+            <div id="practiceStatus" class="status-pill">Ready — click any measure to set start position.</div>
+          </div>
+
+          <div id="composeDrawer" class="flyout-panel hidden">
+            <div class="flyout-header">
+              <strong data-i18n="Compose Music">Compose Music</strong>
+              <button id="btnCloseCompose" class="icon-btn" title="Close">×</button>
+            </div>
+            <div class="control-row">
+              <input id="composeTitle" type="text" class="input flex-1" placeholder="Untitled composition" value="My Composition" />
+            </div>
+            <div class="control-row">
+              <div class="stepper">
+                <button id="btnComposeBpmDown" class="step-btn">−</button>
+                <input id="composeBpm" type="number" min="30" max="300" value="100" class="step-input" />
+                <span class="step-unit">BPM</span>
+                <button id="btnComposeBpmUp" class="step-btn">+</button>
+              </div>
+              <button id="btnComposeRecord" class="btn btn-primary btn-sm" data-i18n="Record">Record</button>
+              <button id="btnComposeClear" class="btn btn-sm" title="Clear notes">Clear</button>
+            </div>
+            <div class="control-row">
+              <select id="composeDevice" class="select flex-1"></select>
+              <button id="btnComposeRefresh" class="btn btn-sm" data-i18n="Refresh">Refresh</button>
+            </div>
+            <div class="control-row wrap checks">
+              <label class="check-label">
+                <input type="checkbox" id="chkComposeSound" checked />
+                <span data-i18n="Play piano sound">Play piano sound</span>
+              </label>
+              <label class="check-label">
+                <input type="checkbox" id="chkComposeMetro" />
+                <span data-i18n="Enable metronome">Enable metronome</span>
+              </label>
+            </div>
+            <div class="control-row">
+              <button id="btnComposeSave" class="btn btn-mode-compose full-w btn-sm" data-i18n="Save MusicXML">Save MusicXML</button>
+            </div>
+            <div id="composeStatus" class="status-pill">Play a key or click Record to start capturing notes.</div>
+          </div>
+
+          <div id="scoreViewport" class="score-viewport">
+            <div id="scorePages" class="score-pages"></div>
+          </div>
+
+          <div id="composeKeyboardDock" class="compose-dock hidden">
+            <div class="compose-dock-bar">
+              <span class="muted tiny">A S D F G H J K: white keys &bull; W E T Y U: black keys &bull; Z / X: octave <strong id="composeOctaveLabel">C4</strong></span>
+              <span id="composeNoteCount" class="badge">0 notes</span>
+            </div>
+            <div id="composePianoKeys" class="interactive-piano"></div>
+          </div>
+        </div>
+
+        <!-- FALLING NOTES (GPU HTML5 Canvas + Vector SVG Strip) -->
+        <div id="stageFalling" class="stage-pane stage-falling">
+          <div class="falling-toolbar">
+            <div class="falling-toolbar-row">
+              <h2 id="fallingTitle" class="falling-title">Score</h2>
+              <div class="falling-actions">
+                <button id="btnFallingStart" class="btn btn-primary btn-sm" data-i18n="Start">Start</button>
+                <button id="btnFallingStop" class="btn btn-danger btn-sm" disabled data-i18n="Stop">Stop</button>
+              </div>
+            </div>
+            <div class="falling-toolbar-row wrap">
+              <div class="stepper">
+                <button id="btnFallBpmDown" class="step-btn">−</button>
+                <input id="fallBpm" type="number" min="20" max="400" value="120" class="step-input" />
+                <span class="step-unit">BPM</span>
+                <button id="btnFallBpmUp" class="step-btn">+</button>
+              </div>
+              <select id="fallBeatUnit" class="select">
+                <option value="2" data-i18n="Half note">Half note</option>
+                <option value="1" selected data-i18n="Quarter note">Quarter note</option>
+                <option value="0.5" data-i18n="Eighth note">Eighth note</option>
+              </select>
+              <select id="fallTolerance" class="select" title="Timing tolerance">
+                <option value="60">60 ms</option>
+                <option value="80">80 ms</option>
+                <option value="100">100 ms</option>
+                <option value="140" selected>140 ms</option>
+                <option value="180">180 ms</option>
+                <option value="220">220 ms</option>
+                <option value="260">260 ms</option>
+                <option value="300">300 ms</option>
+              </select>
+              <select id="fallDevice" class="select flex-1"></select>
+              <button id="btnFallRefresh" class="btn btn-sm" data-i18n="Refresh">Refresh</button>
+            </div>
+            <div class="falling-toolbar-row wrap mixer-row">
+              <label class="slider-label">
+                <span data-i18n="Metronome volume">Metronome volume</span>
+                <input type="range" id="fallMetroVol" min="0" max="1" step="0.05" value="0.45" />
+              </label>
+              <label class="check-label">
+                <input type="checkbox" id="chkFallSound" checked />
+                <span data-i18n="Play piano sound">Play piano sound</span>
+              </label>
+              <label class="check-label">
+                <input type="checkbox" id="chkFallBacking" />
+                <span data-i18n="Enable backing track">Enable backing track</span>
+              </label>
+              <label class="slider-label">
+                <span data-i18n="Backing volume">Backing volume</span>
+                <input type="range" id="fallBackingVol" min="0" max="1" step="0.05" value="0.7" />
+              </label>
+              <div id="fallLiveStats" class="fall-stats">
+                <span class="stat perfect">Perfect <strong id="statPerfect">0</strong></span>
+                <span class="stat good">Good <strong id="statGood">0</strong></span>
+                <span class="stat miss">Miss <strong id="statMiss">0</strong></span>
+              </div>
+            </div>
+          </div>
+
+          <div id="fallScoreStrip" class="fall-score-strip">
+            <div id="fallScoreViewport" class="fall-score-inner"></div>
+            <div id="fallScoreCursor" class="fall-score-cursor"></div>
+            <div id="fallCountInBadge" class="count-in-badge hidden">4</div>
+          </div>
+
+          <div id="fallStatus" class="fall-status-bar">Choose a BPM and input device, then press Start.</div>
+
+          <div class="fall-canvas-wrap">
+            <canvas id="fallCanvas"></canvas>
+            <div id="fallResults" class="results-card hidden">
+              <h3>Performance Complete</h3>
+              <div class="results-grid">
+                <div class="res-box perfect"><strong id="resPerfect">0</strong><span>Perfect</span></div>
+                <div class="res-box good"><strong id="resGood">0</strong><span>Good</span></div>
+                <div class="res-box miss"><strong id="resMiss">0</strong><span>Miss</span></div>
+              </div>
+              <div id="resAccuracy" class="res-accuracy">Accuracy: 100%</div>
+              <div class="results-actions">
+                <button id="btnFallAgain" class="btn btn-primary">Play again</button>
+                <button id="btnFallDone" class="btn">Back to score</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+
+      <aside id="sidebarRight" class="sidebar-right">
+        <div class="inspector-block">
+          <span id="docStateBadge" class="badge">NO SCORE</span>
+          <h3 id="docTitle" class="inspector-title">Untitled score</h3>
+          <p id="docMeta" class="muted small">Blank piano sheet</p>
+        </div>
+        <div class="divider"></div>
+        <div class="inspector-block">
+          <div class="sidebar-section-label" data-i18n="Score zoom">Score zoom</div>
+          <div class="zoom-row">
+            <button id="btnZoomOut" class="btn btn-sm">−</button>
+            <button id="btnZoomReset" class="btn btn-sm zoom-pct">100%</button>
+            <button id="btnZoomIn" class="btn btn-sm">+</button>
+          </div>
+          <p class="muted tiny">Ctrl + Scroll to zoom smoothly</p>
+        </div>
+        <div class="divider"></div>
+        <div class="inspector-block">
+          <button id="btnSaveMusicXml" class="btn btn-primary full-w" disabled data-i18n="Save MusicXML">Save MusicXML</button>
+        </div>
+      </aside>
+    </section>
+
+    <!-- VIEW 3: SETTINGS -->
+    <section id="viewSettings" class="view view-settings">
+      <div class="settings-container">
+        <div class="settings-header">
+          <h1 data-i18n="Settings">Settings</h1>
+          <button id="btnSettingsDone" class="btn btn-primary" data-i18n="Done">Done</button>
+        </div>
+
+        <h2 data-i18n="Appearance">Appearance</h2>
+        <div class="choice-cards" id="themeCards">
+          <button class="choice-card" data-theme-choice="Light">
+            <div class="theme-swatch swatch-light"><span></span><span></span></div>
+            <strong data-i18n="Light mode">Light mode</strong>
+          </button>
+          <button class="choice-card" data-theme-choice="Dark">
+            <div class="theme-swatch swatch-dark"><span></span><span></span></div>
+            <strong data-i18n="Dark mode">Dark mode</strong>
+          </button>
+          <button class="choice-card" data-theme-choice="Midnight">
+            <div class="theme-swatch swatch-midnight"><span></span><span></span></div>
+            <strong data-i18n="Midnight mode">Midnight mode</strong>
+          </button>
+        </div>
+
+        <h2 data-i18n="Text size">Text size</h2>
+        <div class="choice-cards" id="sizeCards">
+          <button class="choice-card" data-size-choice="Small">
+            <span class="size-preview s-sm">Aa</span>
+            <strong data-i18n="Small">Small</strong>
+          </button>
+          <button class="choice-card" data-size-choice="Medium">
+            <span class="size-preview s-md">Aa</span>
+            <strong data-i18n="Medium">Medium</strong>
+          </button>
+          <button class="choice-card" data-size-choice="Big">
+            <span class="size-preview s-lg">Aa</span>
+            <strong data-i18n="Big">Big</strong>
+          </button>
+        </div>
+
+        <h2 data-i18n="Language">Language</h2>
+        <div class="choice-cards" id="langCards">
+          <button class="choice-card" data-lang-choice="en">
+            <span class="lang-tag">EN</span>
+            <strong>English</strong>
+          </button>
+          <button class="choice-card" data-lang-choice="zh-TW">
+            <span class="lang-tag">繁中</span>
+            <strong>繁體中文</strong>
+          </button>
+          <button class="choice-card" data-lang-choice="id">
+            <span class="lang-tag">ID</span>
+            <strong>Bahasa Indonesia</strong>
+          </button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Info Modal -->
+  <div id="infoModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>How to use Cantatio</h2>
+        <button id="btnInfoClose" class="icon-btn">×</button>
+      </div>
+      <div class="info-list">
+        <div class="info-item">
+          <strong data-i18n="Library">Library</strong>
+          <p class="muted small">Open or drag-and-drop MusicXML, MIDI, PDF, or score images. Reopen any score from Recently opened.</p>
+        </div>
+        <div class="info-item">
+          <strong data-i18n="Practice mode">Practice mode</strong>
+          <p class="muted small">Choose MIDI, Computer keyboard, or Audio input, then start live matching or match a performance file. Click any measure to start from that bar.</p>
+        </div>
+        <div class="info-item">
+          <strong data-i18n="Falling notes">Falling notes</strong>
+          <p class="muted small">Set your tempo and input device, press Start, and play notes as they reach the keyboard for real-time Perfect / Good / Miss grading.</p>
+        </div>
+        <div class="info-item">
+          <strong data-i18n="Compose Music">Compose Music</strong>
+          <p class="muted small">Play on your MIDI keyboard, computer keyboard, or on-screen keys to capture notes, engrave them immediately, and save as MusicXML.</p>
+        </div>
+        <div class="info-item">
+          <strong data-i18n="Settings">Settings</strong>
+          <p class="muted small">Switch between Light, Dark, and Midnight modes, adjust text size, or change language instantly.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Drag & Drop Overlay -->
+  <div id="dropOverlay" class="drop-overlay hidden">
+    <div class="drop-box">
+      <div class="drop-icon">♪</div>
+      <strong>Drop your score file here</strong>
+      <span class="muted">MusicXML, MIDI, PDF, PNG, JPG, WebP, TIFF</span>
+    </div>
+  </div>
+
+  <!-- Loading Overlay -->
+  <div id="loadingOverlay" class="loading-overlay hidden">
+    <div class="loading-card">
+      <div class="loading-logo">cantatio.</div>
+      <div id="loadingMessage" class="muted">Loading score...</div>
+      <div class="progress-track"><div id="loadingBar" class="progress-bar"></div></div>
+      <button id="btnCancelLoad" class="btn btn-sm hidden" data-i18n="Cancel">Cancel</button>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toastStack" class="toast-stack"></div>
+
+  <script src="/falling.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

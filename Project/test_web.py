@@ -1,0 +1,144 @@
+"""Automated verification tests for Cantatio's GPU Web UI backend."""
+import json
+from pathlib import Path
+import tempfile
+import time
+import unittest
+import urllib.request
+
+import cantatio_web
+
+
+class TestCantatioWeb(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._orig_library = cantatio_web.LIBRARY_PATH
+        cls._tmp = tempfile.TemporaryDirectory()
+        cantatio_web.LIBRARY_PATH = Path(cls._tmp.name) / "library.json"
+        cls.server, cls.state, cls.port = cantatio_web.start_server(0)
+        cls.base = f"http://127.0.0.1:{cls.port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.state.shutdown()
+        cls.server.shutdown()
+        cls.server.server_close()
+        cantatio_web.LIBRARY_PATH = cls._orig_library
+        cls._tmp.cleanup()
+
+    def _get(self, path):
+        with urllib.request.urlopen(f"{self.base}{path}", timeout=10) as resp:
+            return resp.status, resp.headers.get("Content-Type", ""), resp.read()
+
+    def _post_json(self, path, payload):
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.base}{path}",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def test_static_files_and_fonts_served(self):
+        for route, expected_mime in (
+            ("/", "text/html"),
+            ("/styles.css", "text/css"),
+            ("/app.js", "javascript"),
+            ("/falling.js", "javascript"),
+            ("/assets/fonts/Gakys.ttf", ""),
+            ("/assets/ui-fonts/RobotoSlab-Regular.ttf", ""),
+        ):
+            status, ctype, body = self._get(route)
+            self.assertEqual(status, 200, route)
+            self.assertGreater(len(body), 100, route)
+            if expected_mime:
+                self.assertIn(expected_mime, ctype.lower(), route)
+
+    def test_bootstrap_and_devices(self):
+        status, _, body = self._get("/api/bootstrap")
+        self.assertEqual(status, 200)
+        data = json.loads(body.decode("utf-8"))
+        self.assertIn("settings", data)
+        self.assertIn("themes", data)
+        self.assertIn("id", data["languages"])
+        self.assertIn("library", data)
+
+        status, _, dev_body = self._get("/api/devices?input_type=midi")
+        self.assertEqual(status, 200)
+        self.assertIn("devices", json.loads(dev_body.decode("utf-8")))
+
+    def test_open_sample_score_returns_vector_svg_fast(self):
+        sample = Path(__file__).with_name("score.musicxml")
+        t0 = time.monotonic()
+        status, res = self._post_json("/api/score/open", {"path": str(sample)})
+        elapsed_ms = (time.monotonic() - t0) * 1000
+        self.assertEqual(status, 200)
+        self.assertFalse(res.get("async"))
+        sheet = res["sheet"]
+        self.assertIn("<svg", sheet["pages"][0]["svg"])
+        self.assertEqual(sheet["note_count"], 4)
+        self.assertGreater(len(sheet["practice"]["notes"]), 0)
+
+        t1 = time.monotonic()
+        status2, _ = self._post_json("/api/score/open", {"path": str(sample)})
+        cached_ms = (time.monotonic() - t1) * 1000
+        self.assertEqual(status2, 200)
+        print(f"[perf] Vector SVG load: {elapsed_ms:.1f} ms | Cached reload: {cached_ms:.1f} ms")
+
+    def test_compose_engrave_musicxml_to_svg(self):
+        notes = [[60, 0.0, 0.5], [64, 0.5, 1.0], [67, 1.0, 1.5], [72, 1.5, 2.0]]
+        status, res = self._post_json("/api/compose/engrave", {"notes": notes, "bpm": 120, "title": "Test Melody"})
+        self.assertEqual(status, 200)
+        sheet = res["sheet"]
+        self.assertEqual(sheet["title"], "Test Melody")
+        self.assertIn("<svg", sheet["pages"][0]["svg"])
+        self.assertEqual(sheet["note_count"], 4)
+
+    def test_practice_mode_computer_keyboard_flow(self):
+        sample = Path(__file__).with_name("score.musicxml")
+        q = self.state.broker.subscribe()
+        try:
+            status, _ = self._post_json("/api/match/start", {
+                "score_file": str(sample),
+                "input_type": "midi",
+                "device": "Computer keyboard",
+                "play_sound": False,
+            })
+            self.assertEqual(status, 200)
+            seen_listening = False
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not seen_listening:
+                try:
+                    if "Listening to computer keyboard" in q.get(timeout=0.1).decode("utf-8"):
+                        seen_listening = True
+                except Exception:
+                    pass
+            self.assertTrue(seen_listening)
+
+            self._post_json("/api/match/key", {"type": "note_on", "note": 60, "velocity": 80})
+            self._post_json("/api/match/key", {"type": "note_off", "note": 60, "velocity": 0})
+            seen_quarter = False
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not seen_quarter:
+                try:
+                    if '"kind":"quarter"' in q.get(timeout=0.1).decode("utf-8"):
+                        seen_quarter = True
+                except Exception:
+                    pass
+            self.assertTrue(seen_quarter)
+        finally:
+            self._post_json("/api/match/stop", {})
+            self.state.broker.unsubscribe(q)
+
+    def test_thumbnail_endpoint(self):
+        sample = Path(__file__).with_name("score.musicxml")
+        status, ctype, body = self._get(f"/api/thumbnail?path={sample}")
+        self.assertEqual(status, 200)
+        self.assertIn("image/png", ctype)
+        self.assertTrue(body.startswith(b"\x89PNG"))
+
+
+if __name__ == "__main__":
+    unittest.main()
