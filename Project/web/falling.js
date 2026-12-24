@@ -312,6 +312,11 @@
       this._updateStats({ Perfect: 0, Good: 0, Miss: 0 });
       this.elResults.classList.add("hidden");
       this._drawIdle();
+      requestAnimationFrame(() => {
+        this._resizeCanvas();
+        this._renderSystem(Math.max(0, this.currentSystemIndex), true);
+        if (!this.running) this._drawIdle();
+      });
       this.scanDevices();
     }
 
@@ -391,13 +396,13 @@
       const sh = Math.max(120, stripRect.height);
 
       const [x1, y1, x2, y2] = sys.bounds;
-      const padX = 24, padY = 26;
+      const padX = 28, padY = 44;
       const cropL = Math.max(0, x1 - padX);
       const cropT = Math.max(0, y1 - padY);
       const cropW = Math.min(page.width, x2 + padX) - cropL;
       const cropH = Math.min(page.height, y2 + padY) - cropT;
 
-      const scale = Math.min((sw - 24) / Math.max(1, cropW), (sh - 16) / Math.max(1, cropH), 2.1);
+      const scale = Math.min((sw - 28) / Math.max(1, cropW), (sh - 20) / Math.max(1, cropH), 2.3);
       const offsetX = (sw - cropW * scale) / 2;
       const offsetY = (sh - cropH * scale) / 2;
 

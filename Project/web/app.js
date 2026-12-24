@@ -84,12 +84,21 @@
     document.getElementById("loadingOverlay").classList.add("hidden");
   }
 
+  const ENGLISH_EDITORIAL = {
+    "RECENTLY OPENED": "Recently opened",
+    "COMPOSED MUSIC": "Composed music",
+  };
+
   function t(text) {
     const lang = state.settings.language;
-    if (lang === "en") return text;
+    if (lang === "en") return ENGLISH_EDITORIAL[text] || text;
     const pair = state.labels[text];
     if (!pair) return text;
-    return lang === "zh-TW" ? pair[0] : pair[1];
+    const translated = lang === "zh-TW" ? pair[0] : pair[1];
+    // Avoid shouting ALL-CAPS on localized section headings too.
+    if (text === "RECENTLY OPENED" && lang === "id") return "Baru dibuka";
+    if (text === "COMPOSED MUSIC" && lang === "id") return "Musik komposisi";
+    return translated;
   }
 
   function applySettingsToDOM() {
@@ -125,6 +134,8 @@
     document.getElementById("viewHome").classList.toggle("active", viewName === "home");
     document.getElementById("viewWorkspace").classList.toggle("active", viewName === "workspace");
     document.getElementById("viewSettings").classList.toggle("active", viewName === "settings");
+    document.getElementById("btnHome").classList.toggle("active", viewName === "home");
+    document.getElementById("btnSettings").classList.toggle("active", viewName === "settings");
     hideLibraryDropdown();
   }
 
@@ -140,16 +151,12 @@
     state.workspaceMode = mode;
     setView("workspace");
 
-    document.querySelectorAll(".nav-item[data-mode]").forEach((b) =>
-      b.classList.toggle("active", b.dataset.mode === mode)
-    );
-
     const isFalling = mode === "falling";
+    document.getElementById("practiceSidebar").classList.toggle("hidden", mode !== "practice");
+    document.getElementById("composeSidebar").classList.toggle("hidden", mode !== "compose");
     document.getElementById("stageScore").classList.toggle("active", !isFalling);
     document.getElementById("stageFalling").classList.toggle("active", isFalling);
     document.getElementById("sidebarRight").classList.toggle("hidden", isFalling);
-    document.getElementById("practiceDrawer").classList.toggle("hidden", mode !== "practice");
-    document.getElementById("composeDrawer").classList.toggle("hidden", mode !== "compose");
     document.getElementById("composeKeyboardDock").classList.toggle("hidden", mode !== "compose");
 
     document.querySelectorAll(".score-page-card").forEach((c) =>
@@ -183,14 +190,18 @@
         const card = document.createElement("div");
         card.className = "score-card";
         card.dataset.path = item.path;
+        const extLabel = item.ext === "MUSICXML" ? "MusicXML" : item.ext;
         card.innerHTML = `
           <div class="score-card-thumb">
             <img loading="lazy" src="/api/thumbnail?path=${encodeURIComponent(item.path)}" alt="" />
-            <span class="score-card-ext">${item.ext}</span>
           </div>
-          <div class="score-card-title"></div>
+          <div class="score-card-meta">
+            <div class="score-card-title"></div>
+            <div class="score-card-format"></div>
+          </div>
         `;
         card.querySelector(".score-card-title").textContent = item.title;
+        card.querySelector(".score-card-format").textContent = extLabel;
         card.addEventListener("click", (e) => {
           e.stopPropagation();
           toggleLibraryDropdown(item, card, grid);
@@ -203,16 +214,6 @@
     renderGrid(recent, "recentGrid", "recentEmpty");
     renderGrid(composed, "composedGrid", "composedEmpty");
     document.getElementById("btnTrySample").classList.toggle("hidden", !state.library.sample);
-
-    const curCard = document.getElementById("homeCurrentCard");
-    if (state.sheet) {
-      curCard.classList.remove("hidden");
-      document.getElementById("homeCurrentTitle").textContent = state.sheet.title;
-      document.getElementById("homeCurrentMeta").textContent =
-        `${state.sheet.pages.length} page(s) • ${state.sheet.note_count} notes`;
-    } else {
-      curCard.classList.add("hidden");
-    }
   }
 
   function positionDropdownPointer(dropdown, animate = true) {
@@ -232,9 +233,38 @@
     }
   }
 
+  let confirmResolver = null;
+
+  function showConfirmDialog({ title, message, note = "", confirmLabel = t("Delete") }) {
+    return new Promise((resolve) => {
+      if (confirmResolver) confirmResolver(false);
+      confirmResolver = resolve;
+      document.getElementById("confirmTitle").textContent = title;
+      document.getElementById("confirmMessage").textContent = message;
+      const noteEl = document.getElementById("confirmNote");
+      noteEl.textContent = note;
+      noteEl.classList.toggle("hidden", !note);
+      document.getElementById("btnConfirmOk").textContent = confirmLabel;
+      document.getElementById("confirmModal").classList.remove("hidden");
+      document.getElementById("btnConfirmCancel").focus();
+    });
+  }
+
+  function closeConfirmDialog(accepted) {
+    document.getElementById("confirmModal").classList.add("hidden");
+    const resolve = confirmResolver;
+    confirmResolver = null;
+    if (resolve) resolve(Boolean(accepted));
+  }
+
   async function deleteLibraryItem(item) {
     if (!item) return;
-    const ok = window.confirm(`Remove '${item.title}' from your library?`);
+    const ok = await showConfirmDialog({
+      title: "Remove from library",
+      message: `Remove '${item.title}' from your library?`,
+      note: "The original file on your computer will not be deleted.",
+      confirmLabel: t("Delete"),
+    });
     if (!ok) return;
     hideLibraryDropdown();
     const res = await api("/api/library/delete", { method: "POST", body: { path: item.path } });
@@ -406,9 +436,10 @@
     const pill = document.getElementById("topbarScorePill");
     pill.textContent = sheet.title;
     pill.classList.remove("hidden");
-    document.getElementById("docStateBadge").textContent = sheet.recognized ? "RECOGNIZED" : "LOADED";
+    document.getElementById("docStateBadge").textContent = sheet.recognized ? "Recognized" : "Loaded";
     document.getElementById("docTitle").textContent = sheet.title;
-    document.getElementById("docMeta").textContent = `${sheet.pages.length} page(s) • ${sheet.note_count} notes`;
+    const pCount = sheet.pages.length;
+    document.getElementById("docMeta").textContent = `${pCount} ${pCount === 1 ? "page" : "pages"}, ${sheet.note_count} notes`;
     document.getElementById("btnSaveMusicXml").disabled = false;
 
     renderScorePages();
@@ -428,7 +459,7 @@
         ${Array.from({ length: 5 }, () => `<div class="blank-staff"><span></span><span></span><span></span><span></span><span></span></div>`).join("")}
       </div>
     `;
-    document.getElementById("docStateBadge").textContent = "NEW SHEET";
+    document.getElementById("docStateBadge").textContent = "New sheet";
     document.getElementById("docTitle").textContent = "Untitled score";
     document.getElementById("docMeta").textContent = "Blank piano sheet";
   }
@@ -961,6 +992,7 @@
       }
       if (e.ctrlKey && e.key === ",") { e.preventDefault(); setView("settings"); return; }
       if (e.key === "Escape") {
+        if (confirmResolver) { closeConfirmDialog(false); return; }
         hideLibraryDropdown();
         document.getElementById("infoModal").classList.add("hidden");
         return;
@@ -1062,6 +1094,11 @@
     document.getElementById("infoModal").addEventListener("click", (e) => {
       if (e.target.id === "infoModal") e.target.classList.add("hidden");
     });
+    document.getElementById("btnConfirmCancel").addEventListener("click", () => closeConfirmDialog(false));
+    document.getElementById("btnConfirmOk").addEventListener("click", () => closeConfirmDialog(true));
+    document.getElementById("confirmModal").addEventListener("click", (e) => {
+      if (e.target.id === "confirmModal") closeConfirmDialog(false);
+    });
 
     document.getElementById("btnHomeOpen").addEventListener("click", () => promptOpenScore("practice"));
     document.getElementById("btnTrySample").addEventListener("click", () => {
@@ -1069,14 +1106,10 @@
     });
     document.getElementById("btnHomeCompose").addEventListener("click", (e) => { e.stopPropagation(); setWorkspaceMode("compose"); });
     document.getElementById("homeComposeCard").addEventListener("click", () => setWorkspaceMode("compose"));
-    document.getElementById("btnResumePractice").addEventListener("click", () => setWorkspaceMode("practice"));
-    document.getElementById("btnResumeFalling").addEventListener("click", () => setWorkspaceMode("falling"));
 
-    document.getElementById("navPractice").addEventListener("click", () => setWorkspaceMode("practice"));
-    document.getElementById("navFalling").addEventListener("click", () => setWorkspaceMode("falling"));
-    document.getElementById("navCompose").addEventListener("click", () => setWorkspaceMode("compose"));
-    document.getElementById("navOpenScore").addEventListener("click", () => promptOpenScore("practice"));
-    document.getElementById("navNewSheet").addEventListener("click", () => {
+    document.getElementById("btnPracticeToFalling").addEventListener("click", () => setWorkspaceMode("falling"));
+    document.getElementById("btnPracticeOpenScore").addEventListener("click", () => promptOpenScore("practice"));
+    document.getElementById("btnComposeNewSheet").addEventListener("click", () => {
       state.sheet = null;
       document.getElementById("topbarScorePill").classList.add("hidden");
       document.getElementById("btnSaveMusicXml").disabled = true;
@@ -1096,9 +1129,6 @@
       }
     });
 
-    document.getElementById("btnClosePractice").addEventListener("click", () =>
-      document.getElementById("practiceDrawer").classList.add("hidden")
-    );
     document.querySelectorAll("#practiceInputToggle .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll("#practiceInputToggle .seg-btn").forEach((b) => b.classList.remove("active"));
@@ -1121,10 +1151,8 @@
     });
 
     document.getElementById("btnFallDone").addEventListener("click", () => setWorkspaceMode("practice"));
+    document.getElementById("btnFallToPractice").addEventListener("click", () => setWorkspaceMode("practice"));
 
-    document.getElementById("btnCloseCompose").addEventListener("click", () =>
-      document.getElementById("composeDrawer").classList.add("hidden")
-    );
     document.getElementById("btnComposeBpmDown").addEventListener("click", () => {
       const el = document.getElementById("composeBpm");
       el.value = String(Math.max(30, (parseInt(el.value, 10) || 100) - 5));

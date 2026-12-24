@@ -952,11 +952,16 @@ def _make_handler(state: CantatioState):
         def _send_json(self, status: int, obj):
             self._send_bytes(status, "application/json; charset=utf-8", json.dumps(obj).encode("utf-8"))
 
+        def send_error(self, code, message=None, explain=None):
+            self.close_connection = True
+            self._send_json(code, {"error": message or f"HTTP {code}"})
+
         def _read_json(self) -> dict:
             length = int(self.headers.get("Content-Length", "0") or 0)
             if length <= 0:
                 return {}
-            return json.loads(self.rfile.read(length).decode("utf-8"))
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8")) if raw else {}
 
         def do_GET(self):
             parsed = urllib.parse.urlsplit(self.path)
@@ -1015,14 +1020,14 @@ def _make_handler(state: CantatioState):
             parsed = urllib.parse.urlsplit(self.path)
             route = parsed.path
             try:
-                if route == "/api/heartbeat":
-                    state.last_heartbeat = time.monotonic()
-                    self._send_json(200, {"ok": True})
-                    return
                 if route == "/api/upload":
                     self._handle_upload()
                     return
                 body = self._read_json()
+                if route == "/api/heartbeat":
+                    state.last_heartbeat = time.monotonic()
+                    self._send_json(200, {"ok": True})
+                    return
 
                 if route == "/api/settings":
                     self._send_json(200, {"settings": state.save_settings(body)})
@@ -1099,6 +1104,7 @@ def _make_handler(state: CantatioState):
             safe_name = Path(filename).name
             length = int(self.headers.get("Content-Length", "0") or 0)
             if length <= 0 or length > 80 * 1024 * 1024:
+                self.close_connection = True
                 self._send_json(400, {"error": "Invalid file size."})
                 return
             dest = state.temp_dir / f"drop-{int(time.time() * 1000)}-{safe_name}"

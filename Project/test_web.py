@@ -132,6 +132,25 @@ class TestCantatioWeb(unittest.TestCase):
             self._post_json("/api/match/stop", {})
             self.state.broker.unsubscribe(q)
 
+    def test_keepalive_heartbeat_does_not_corrupt_next_post(self):
+        import http.client
+        sample = Path(__file__).with_name("score.musicxml")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("POST", "/api/heartbeat", body="{}", headers={"Content-Type": "application/json"})
+            r1 = conn.getresponse()
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(json.loads(r1.read().decode("utf-8")), {"ok": True})
+
+            payload = json.dumps({"path": str(sample)})
+            conn.request("POST", "/api/score/open", body=payload, headers={"Content-Type": "application/json"})
+            r2 = conn.getresponse()
+            self.assertEqual(r2.status, 200)
+            data = json.loads(r2.read().decode("utf-8"))
+            self.assertIn("sheet", data)
+        finally:
+            conn.close()
+
     def test_thumbnail_endpoint(self):
         sample = Path(__file__).with_name("score.musicxml")
         status, ctype, body = self._get(f"/api/thumbnail?path={sample}")
