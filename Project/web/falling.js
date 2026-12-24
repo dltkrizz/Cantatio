@@ -238,6 +238,7 @@
       this.pitches = [];
       this.keyLineY = 0;
       this.barWidth = 10;
+      this.activePointers = new Map(); // pointerId -> pitch (multi-touch / mouse piano!)
 
       this.elTitle = document.getElementById("fallingTitle");
       this.elStart = document.getElementById("btnFallingStart");
@@ -280,6 +281,61 @@
       this.elRefresh.addEventListener("click", () => this.scanDevices());
       document.getElementById("btnFallAgain").addEventListener("click", () => this.start());
       this.elDevice.addEventListener("change", () => this._updateDeviceHint());
+      this._bindCanvasTouch();
+    }
+
+    _pitchAtPoint(x, y) {
+      if (y < this.keyLineY - 12) return null;
+      const blackH = (this.canvasH - this.keyLineY) * 0.64;
+      if (y <= this.keyLineY + blackH) {
+        for (const p of this.pitches) {
+          const kl = this.keyLayout.get(p);
+          if (kl && kl.black && x >= kl.left - 2 && x <= kl.right + 2) return p;
+        }
+      }
+      for (const p of this.pitches) {
+        const kl = this.keyLayout.get(p);
+        if (kl && !kl.black && x >= kl.left && x <= kl.right) return p;
+      }
+      return null;
+    }
+
+    _bindCanvasTouch() {
+      const releasePointer = (id) => {
+        const prev = this.activePointers.get(id);
+        if (prev !== undefined) {
+          this.activePointers.delete(id);
+          if (!Array.from(this.activePointers.values()).includes(prev)) {
+            this.handleNoteInput("note_off", prev, 0);
+          }
+        }
+      };
+
+      this.canvas.addEventListener("pointerdown", (e) => {
+        const rect = this.canvas.getBoundingClientRect();
+        const pitch = this._pitchAtPoint(e.clientX - rect.left, e.clientY - rect.top);
+        if (pitch === null) return;
+        e.preventDefault();
+        try { this.canvas.setPointerCapture(e.pointerId); } catch (_) {}
+        this.activePointers.set(e.pointerId, pitch);
+        this.handleNoteInput("note_on", pitch, 96);
+      });
+
+      this.canvas.addEventListener("pointermove", (e) => {
+        if (!this.activePointers.has(e.pointerId)) return;
+        const rect = this.canvas.getBoundingClientRect();
+        const pitch = this._pitchAtPoint(e.clientX - rect.left, e.clientY - rect.top);
+        const prev = this.activePointers.get(e.pointerId);
+        if (pitch === prev) return;
+        releasePointer(e.pointerId);
+        if (pitch !== null) {
+          this.activePointers.set(e.pointerId, pitch);
+          this.handleNoteInput("note_on", pitch, 92);
+        }
+      });
+
+      this.canvas.addEventListener("pointerup", (e) => releasePointer(e.pointerId));
+      this.canvas.addEventListener("pointercancel", (e) => releasePointer(e.pointerId));
     }
 
     _stepBpm(delta) {
@@ -366,7 +422,7 @@
       if (!this.pitches.length || !this.canvasW) return;
       const whiteCount = this.pitches.filter((p) => !BLACK_PC.has(((p % 12) + 12) % 12)).length;
       const whiteW = this.canvasW / Math.max(1, whiteCount);
-      this.keyLineY = this.canvasH - Math.min(92, Math.max(46, this.canvasH * 0.22));
+      this.keyLineY = this.canvasH - Math.min(116, Math.max(58, this.canvasH * (window.innerWidth <= 860 ? 0.30 : 0.22)));
       this.barWidth = Math.max(3, whiteW * 0.58);
       let x = 0;
       for (const p of this.pitches) {

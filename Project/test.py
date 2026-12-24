@@ -16,8 +16,12 @@ if __name__ == "__main__":
         _mp.freeze_support()
         if str(_base) not in _sys.path:
             _sys.path.insert(0, str(_base))
-        from cantatio_web import launch as _launch_web
-        _launch_web()
+        if "--mobile" in _sys.argv:
+            from cantatio_web import launch_mobile_server as _launch_mobile
+            _launch_mobile()
+        else:
+            from cantatio_web import launch as _launch_web
+            _launch_web()
         raise SystemExit(0)
 
 from ui_fonts import UI_FONT

@@ -1,0 +1,49 @@
+/* Cantatio PWA Service Worker — enables Android/Chrome WebAPK Install App */
+const CACHE_NAME = "cantatio-shell-v1";
+const SHELL_ASSETS = [
+  "/",
+  "/styles.css",
+  "/app.js",
+  "/falling.js",
+  "/manifest.json",
+  "/assets/icon-192.png",
+  "/assets/icon-512.png",
+  "/assets/fonts/Gakys.ttf",
+  "/assets/ui-fonts/RobotoSlab-Regular.ttf",
+  "/assets/ui-fonts/RobotoSlab-Bold.ttf",
+];
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(SHELL_ASSETS)).catch(() => {})
+  );
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    )
+  );
+  self.clients.claim();
+});
+
+self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
+  // Never intercept API calls, uploads, or live SSE event streams.
+  if (event.request.method !== "GET" || url.pathname.startsWith("/api/")) {
+    return;
+  }
+  event.respondWith(
+    fetch(event.request)
+      .then((resp) => {
+        if (resp && resp.status === 200 && resp.type === "basic") {
+          const clone = resp.clone();
+          caches.open(CACHE_NAME).then((c) => c.put(event.request, clone)).catch(() => {});
+        }
+        return resp;
+      })
+      .catch(() => caches.match(event.request))
+  );
+});

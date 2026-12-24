@@ -151,6 +151,45 @@ class TestCantatioWeb(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_pwa_manifest_icons_qr_and_mobile_server(self):
+        # PWA manifest, Service Worker & generated PNG icons
+        status, ctype, body = self._get("/manifest.json")
+        self.assertEqual(status, 200)
+        self.assertIn("manifest+json", ctype.lower())
+        manifest = json.loads(body.decode("utf-8"))
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertEqual(manifest["short_name"], "Cantatio")
+
+        sw_status, sw_ctype, sw_body = self._get("/sw.js")
+        self.assertEqual(sw_status, 200)
+        self.assertIn("javascript", sw_ctype.lower())
+        self.assertIn(b"cantatio-shell", sw_body)
+
+        for icon_route in ("/assets/icon-192.png", "/assets/icon-512.png"):
+            st_code, _, png_bytes = self._get(icon_route)
+            self.assertEqual(st_code, 200)
+            self.assertTrue(png_bytes.startswith(b"\x89PNG"))
+
+        # Start LAN mobile server & verify valid QR SVG
+        st_code, res = self._post_json("/api/mobile/start", {"port": 0})
+        self.assertEqual(st_code, 200)
+        self.assertTrue(res["active"])
+        self.assertTrue(res["url"].startswith("http://"))
+        self.assertIn("<svg", res["qr_svg"])
+        self.assertIn("<path", res["qr_svg"])
+
+        # Stop LAN mobile server cleanly
+        st_code2, res2 = self._post_json("/api/mobile/stop", {})
+        self.assertEqual(st_code2, 200)
+        self.assertFalse(res2["active"])
+
+    def test_mobile_musicxml_download(self):
+        sample = Path(__file__).with_name("score.musicxml")
+        self._post_json("/api/score/open", {"path": str(sample)})
+        status, _, body = self._get("/api/score/download")
+        self.assertEqual(status, 200)
+        self.assertIn(b"<score-partwise", body)
+
     def test_thumbnail_endpoint(self):
         sample = Path(__file__).with_name("score.musicxml")
         status, ctype, body = self._get(f"/api/thumbnail?path={sample}")

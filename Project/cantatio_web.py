@@ -18,6 +18,7 @@ from pathlib import Path
 from queue import Empty, Full, Queue
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -520,6 +521,10 @@ class CantatioState:
         self.last_heartbeat = time.monotonic()
         self.native_window = None
         self.native_hwnd: int | None = None
+        self.lan_server: http.server.ThreadingHTTPServer | None = None
+        self.lan_port: int | None = None
+        self.tunnel_proc: subprocess.Popen | None = None
+        self.tunnel_url: str | None = None
 
     def load_settings(self) -> dict:
         defaults = {"theme": "Midnight", "text_size": "Medium", "language": "en"}
@@ -917,7 +922,156 @@ class CantatioState:
         self.remember_score(str(dst))
         return {"saved": str(dst), "library": self.library_payload()}
 
+    def active_musicxml_bytes(self) -> tuple[bytes, str]:
+        source = self.recognized_xml_path or self.active_score_file
+        if not source or not Path(source).is_file():
+            raise ValueError("No score is currently loaded.")
+        src_path = Path(source)
+        filename = f"{src_path.stem}.musicxml"
+        if src_path.suffix.lower() in {".mid", ".midi"}:
+            import partitura
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td) / filename
+                partitura.save_musicxml(partitura.load_score(str(src_path)), str(tmp))
+                return tmp.read_bytes(), filename
+        return src_path.read_bytes(), filename
+
+    def start_lan_server(self, preferred_port: int = 8765) -> dict:
+        with self.lock:
+            if self.lan_server is not None and self.lan_port is not None:
+                return self.mobile_status()
+            handler = _make_handler(self)
+            server = None
+            for port in (preferred_port, 0):
+                try:
+                    server = http.server.ThreadingHTTPServer(("0.0.0.0", port), handler)
+                    break
+                except OSError:
+                    continue
+            if server is None:
+                raise RuntimeError("Could not start LAN mobile server.")
+            server.daemon_threads = True
+            self.lan_server = server
+            self.lan_port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        return self.mobile_status()
+
+    def stop_lan_server(self) -> dict:
+        self.stop_https_tunnel()
+        with self.lock:
+            server = self.lan_server
+            self.lan_server = None
+            self.lan_port = None
+        if server is not None:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:
+                pass
+        return self.mobile_status()
+
+    def start_https_tunnel(self) -> dict:
+        exe = _find_cloudflared()
+        if not exe:
+            raise RuntimeError(
+                "Cloudflare Tunnel (cloudflared) is not installed yet. "
+                "Install it once in PowerShell with: winget install Cloudflare.cloudflared"
+            )
+        status = self.start_lan_server()
+        port = status.get("port")
+        with self.lock:
+            if self.tunnel_proc is not None and self.tunnel_proc.poll() is None and self.tunnel_url:
+                return self.mobile_status()
+        self.stop_https_tunnel()
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        proc = subprocess.Popen(
+            [exe, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=flags,
+        )
+        found_url: list[str] = []
+        ready = threading.Event()
+        url_re = re.compile(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com")
+
+        def read_output():
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    m = url_re.search(line)
+                    if m and not found_url:
+                        found_url.append(m.group(0) + "/")
+                        ready.set()
+            except Exception:
+                pass
+            finally:
+                ready.set()
+
+        threading.Thread(target=read_output, daemon=True).start()
+        ready.wait(timeout=18.0)
+        if not found_url:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            raise RuntimeError("Could not obtain an HTTPS link from Cloudflare Tunnel. Check your internet connection.")
+        with self.lock:
+            self.tunnel_proc = proc
+            self.tunnel_url = found_url[0]
+        return self.mobile_status()
+
+    def stop_https_tunnel(self) -> dict:
+        with self.lock:
+            proc = self.tunnel_proc
+            self.tunnel_proc = None
+            self.tunnel_url = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        return self.mobile_status()
+
+    def mobile_status(self) -> dict:
+        with self.lock:
+            port = self.lan_port
+            tunnel_url = self.tunnel_url if (self.tunnel_proc is not None and self.tunnel_proc.poll() is None) else None
+        apk_file = ASSETS_DIR / "Cantatio.apk"
+        apk_ready = apk_file.is_file()
+        if port is None:
+            return {"active": False, "url": None, "urls": [], "https_url": None, "qr_svg": None,
+                    "apk_ready": apk_ready, "apk_url": None, "apk_qr_svg": None}
+        ips = _local_lan_ips()
+        urls = [f"http://{ip}:{port}/" for ip in ips]
+        primary = tunnel_url or (urls[0] if urls else f"http://127.0.0.1:{port}/")
+        apk_url = f"{primary.rstrip('/')}/download/Cantatio.apk" if apk_ready else None
+        svg = None
+        apk_svg = None
+        try:
+            from qr_svg import qr_svg
+            svg = qr_svg(primary)
+            if apk_url:
+                apk_svg = qr_svg(apk_url)
+        except Exception:
+            pass
+        return {
+            "active": True,
+            "url": primary,
+            "lan_url": urls[0] if urls else f"http://127.0.0.1:{port}/",
+            "https_url": tunnel_url,
+            "urls": urls,
+            "port": port,
+            "qr_svg": svg,
+            "apk_ready": apk_ready,
+            "apk_url": apk_url,
+            "apk_qr_svg": apk_svg,
+        }
+
     def shutdown(self):
+        self.stop_lan_server()
         self.cancel_scan()
         self.stop_match()
         self.close_midi_port()
@@ -994,7 +1148,33 @@ def _make_handler(state: CantatioState):
                 if route == "/api/thumbnail":
                     self._handle_thumbnail(query.get("path", [""])[0])
                     return
+                if route == "/api/mobile/status":
+                    self._send_json(200, state.mobile_status())
+                    return
+                if route == "/download/Cantatio.apk":
+                    apk_path = ASSETS_DIR / "Cantatio.apk"
+                    if apk_path.is_file():
+                        self._send_bytes(
+                            200,
+                            "application/vnd.android.package-archive",
+                            apk_path.read_bytes(),
+                            {"Content-Disposition": 'attachment; filename="Cantatio.apk"'},
+                        )
+                    else:
+                        self._send_json(404, {"error": "Cantatio.apk has not been placed in Project/assets/Cantatio.apk yet."})
+                    return
+                if route == "/api/score/download":
+                    data, fname = state.active_musicxml_bytes()
+                    safe_fname = re.sub(r'[^A-Za-z0-9._ -]+', "_", fname)
+                    self._send_bytes(
+                        200,
+                        "application/vnd.recordare.musicxml+xml; charset=utf-8",
+                        data,
+                        {"Content-Disposition": f'attachment; filename="{safe_fname}"'},
+                    )
+                    return
                 if route.startswith("/assets/"):
+                    _ensure_app_icon()
                     rel = urllib.parse.unquote(route[len("/assets/"):])
                     target = (ASSETS_DIR / rel).resolve()
                     if target.is_file() and ASSETS_DIR.resolve() in target.parents:
@@ -1008,9 +1188,12 @@ def _make_handler(state: CantatioState):
                 target = (WEB_DIR / rel).resolve()
                 if target.is_file() and (target.parent == WEB_DIR.resolve() or WEB_DIR.resolve() in target.parents):
                     ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-                    if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+                    if rel == "manifest.json":
+                        ctype = "application/manifest+json; charset=utf-8"
+                    elif ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
                         ctype += "; charset=utf-8"
-                    self._send_bytes(200, ctype, target.read_bytes())
+                    extra = {"Service-Worker-Allowed": "/"} if rel == "sw.js" else None
+                    self._send_bytes(200, ctype, target.read_bytes(), extra)
                     return
                 self._send_json(404, {"error": "Not found"})
             except Exception as exc:
@@ -1094,6 +1277,25 @@ def _make_handler(state: CantatioState):
                         body.get("title", "Piano recording"), ask_path=bool(body.get("ask_path", True)),
                     )
                     self._send_json(200, res)
+                elif route == "/api/compose/download":
+                    tuples = [(int(n[0]), float(n[1]), float(n[2])) for n in body.get("notes", [])]
+                    title = body.get("title", "Piano recording") or "Piano recording"
+                    xml_bytes = recording_xml(tuples, round(float(body.get("bpm", 100))), title=title)
+                    safe_name = re.sub(r'[^A-Za-z0-9._ -]+', "_", title.strip()) or "composition"
+                    self._send_bytes(
+                        200,
+                        "application/vnd.recordare.musicxml+xml; charset=utf-8",
+                        xml_bytes,
+                        {"Content-Disposition": f'attachment; filename="{safe_name}.musicxml"'},
+                    )
+                elif route == "/api/mobile/start":
+                    self._send_json(200, state.start_lan_server(int(body.get("port", 8765))))
+                elif route == "/api/mobile/stop":
+                    self._send_json(200, state.stop_lan_server())
+                elif route == "/api/mobile/tunnel/start":
+                    self._send_json(200, state.start_https_tunnel())
+                elif route == "/api/mobile/tunnel/stop":
+                    self._send_json(200, state.stop_https_tunnel())
                 else:
                     self._send_json(404, {"error": "Unknown API endpoint"})
             except Exception as exc:
@@ -1160,25 +1362,70 @@ def _make_handler(state: CantatioState):
 # Native Desktop Window Helpers (Icon, Taskbar ID, Windows 11 DWM Title Bar)
 # ---------------------------------------------------------------------------
 
+def _find_cloudflared() -> str | None:
+    found = shutil.which("cloudflared")
+    if found:
+        return found
+    for candidate in (
+        PROJECT_DIR / ".tools" / "cloudflared.exe",
+        Path(os.environ.get("ProgramFiles(x86)", "")) / "cloudflared" / "cloudflared.exe",
+        Path(os.environ.get("ProgramFiles", "")) / "cloudflared" / "cloudflared.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links" / "cloudflared.exe",
+    ):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _local_lan_ips() -> list[str]:
+    ips: list[str] = []
+    # Probe primary outbound interface IP (no packets actually leave the network).
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.connect(("8.8.8.8", 80))
+            primary = sock.getsockname()[0]
+            if primary and not primary.startswith("127."):
+                ips.append(primary)
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254.") and ip not in ips:
+                ips.append(ip)
+    except OSError:
+        pass
+    return ips
+
+
 def _ensure_app_icon() -> str | None:
     icon_path = ASSETS_DIR / "cantatio.ico"
-    if icon_path.is_file():
+    png_192 = ASSETS_DIR / "icon-192.png"
+    png_512 = ASSETS_DIR / "icon-512.png"
+    if icon_path.is_file() and png_192.is_file() and png_512.is_file():
         return str(icon_path)
     try:
         from PIL import Image, ImageDraw, ImageFont
 
-        size = 256
+        size = 512
         img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         draw = ImageDraw.Draw(img)
-        draw.rounded_rectangle((10, 10, size - 10, size - 10), radius=54,
-                               fill="#141a2e", outline="#a9b5ff", width=10)
+        draw.rounded_rectangle((20, 20, size - 20, size - 20), radius=108,
+                               fill="#141a2e", outline="#a9b5ff", width=20)
         font_file = ASSETS_DIR / "fonts" / "Gakys.ttf"
         if font_file.is_file():
-            font = ImageFont.truetype(str(font_file), 164)
+            font = ImageFont.truetype(str(font_file), 328)
         else:
             font = ImageFont.load_default()
-        draw.text((size // 2 + 4, size // 2 - 6), "c.", fill="#f4f5ff", font=font, anchor="mm")
-        img.save(icon_path, format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (256, 256)])
+        draw.text((size // 2 + 8, size // 2 - 12), "c.", fill="#f4f5ff", font=font, anchor="mm")
+        if not png_512.is_file():
+            img.save(png_512, format="PNG")
+        if not png_192.is_file():
+            img.resize((192, 192), Image.Resampling.LANCZOS).save(png_192, format="PNG")
+        if not icon_path.is_file():
+            img.resize((256, 256), Image.Resampling.LANCZOS).save(
+                icon_path, format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (256, 256)]
+            )
         return str(icon_path)
     except Exception:
         return None
@@ -1371,7 +1618,33 @@ def launch(port: int = 0, *, open_browser: bool = True):
         shutil.rmtree(profile_dir, ignore_errors=True)
 
 
+def launch_mobile_server(port: int = 8765):
+    _ensure_app_icon()
+    state = CantatioState()
+    status = state.start_lan_server(port)
+    print("\nCantatio Mobile Server is running!", flush=True)
+    for u in status.get("urls") or [status.get("url")]:
+        print(f"  Open on your phone/tablet (same Wi-Fi): {u}", flush=True)
+    print("  Tip: Use 'Add to Home Screen' in Chrome/Safari for full-screen mobile app mode.", flush=True)
+    print("  Press Ctrl+C to stop.\n", flush=True)
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        state.shutdown()
+
+
 if __name__ == "__main__":
+    if "--mobile" in sys.argv:
+        cli_port = 8765
+        if "--port" in sys.argv:
+            idx = sys.argv.index("--port")
+            if idx + 1 < len(sys.argv):
+                cli_port = int(sys.argv[idx + 1])
+        launch_mobile_server(port=cli_port)
+        raise SystemExit(0)
     no_browser = "--no-browser" in sys.argv
     cli_port = 0
     if "--port" in sys.argv:

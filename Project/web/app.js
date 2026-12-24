@@ -40,6 +40,108 @@
 
   const synth = new WebPianoSynth();
 
+  let deferredInstallPrompt = null;
+
+  function isStandaloneApp() {
+    return window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
+  }
+
+  function setupPwaInstall() {
+    if ("serviceWorker" in navigator && (window.isSecureContext || ["127.0.0.1", "localhost"].includes(window.location.hostname))) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+
+    const btnInstall = document.getElementById("btnInstallApp");
+    const isLocalDesktop = ["127.0.0.1", "localhost", "::1"].includes(window.location.hostname);
+
+    // On phones/tablets opened in a mobile browser (not yet installed), show the Install App button!
+    if (!isLocalDesktop && !isStandaloneApp()) {
+      btnInstall.classList.remove("hidden");
+    }
+
+    window.addEventListener("beforeinstallprompt", (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+      if (!isLocalDesktop && !isStandaloneApp()) {
+        btnInstall.classList.remove("hidden");
+      }
+    });
+
+    window.addEventListener("appinstalled", () => {
+      deferredInstallPrompt = null;
+      btnInstall.classList.add("hidden");
+      toast("Cantatio installed on your device!", "success");
+    });
+
+    btnInstall.addEventListener("click", async () => {
+      if (deferredInstallPrompt) {
+        deferredInstallPrompt.prompt();
+        const choice = await deferredInstallPrompt.userChoice;
+        deferredInstallPrompt = null;
+        if (choice?.outcome === "accepted") {
+          btnInstall.classList.add("hidden");
+        }
+        return;
+      }
+      // Tailored step-by-step install guide for iOS Safari or plain HTTP Android
+      const ua = navigator.userAgent || "";
+      const isIOS = /iPhone|iPad|iPod/i.test(ua);
+      const body = document.getElementById("installGuideBody");
+      if (isIOS) {
+        body.innerHTML = `
+          <div class="install-step-item"><strong>1.</strong> Tap the <strong>Share</strong> icon (square with upward arrow) in Safari.</div>
+          <div class="install-step-item"><strong>2.</strong> Scroll down and tap <strong>Add to Home Screen</strong>, then tap <strong>Add</strong>.</div>
+        `;
+      } else {
+        body.innerHTML = `
+          <div class="install-step-item"><strong>1.</strong> Tap the browser menu (<strong>⋮</strong>) in the top-right corner of Chrome.</div>
+          <div class="install-step-item"><strong>2.</strong> Choose <strong>Install app</strong> or <strong>Add to Home screen</strong> to download Cantatio to your home screen.</div>
+          <p class="muted tiny">Tip: Enable the HTTPS link from Cantatio Desktop for automatic 1-tap app installation.</p>
+        `;
+      }
+      document.getElementById("installModal").classList.remove("hidden");
+    });
+
+    document.getElementById("btnInstallClose").addEventListener("click", () =>
+      document.getElementById("installModal").classList.add("hidden")
+    );
+    document.getElementById("btnInstallGotIt").addEventListener("click", () =>
+      document.getElementById("installModal").classList.add("hidden")
+    );
+    document.getElementById("installModal").addEventListener("click", (e) => {
+      if (e.target.id === "installModal") e.target.classList.add("hidden");
+    });
+  }
+
+  function isRemoteOrMobile() {
+    const h = window.location.hostname;
+    const isLocal = h === "127.0.0.1" || h === "localhost" || h === "::1";
+    return !isLocal || window.innerWidth <= 860;
+  }
+
+  function closeMobileDrawers() {
+    document.getElementById("practiceSidebar")?.classList.remove("mobile-open");
+    document.getElementById("composeSidebar")?.classList.remove("mobile-open");
+    document.querySelector(".falling-sidebar")?.classList.remove("mobile-open");
+    document.getElementById("drawerBackdrop")?.classList.add("hidden");
+  }
+
+  function toggleMobileDrawer() {
+    const target =
+      state.workspaceMode === "practice"
+        ? document.getElementById("practiceSidebar")
+        : state.workspaceMode === "compose"
+          ? document.getElementById("composeSidebar")
+          : document.querySelector(".falling-sidebar");
+    if (!target) return;
+    const willOpen = !target.classList.contains("mobile-open");
+    closeMobileDrawers();
+    if (willOpen) {
+      target.classList.add("mobile-open");
+      document.getElementById("drawerBackdrop").classList.remove("hidden");
+    }
+  }
+
   async function api(url, opts = {}) {
     const fetchOpts = { method: opts.method || "GET", headers: {} };
     if (opts.body !== undefined) {
@@ -136,6 +238,8 @@
     document.getElementById("viewSettings").classList.toggle("active", viewName === "settings");
     document.getElementById("btnHome").classList.toggle("active", viewName === "home");
     document.getElementById("btnSettings").classList.toggle("active", viewName === "settings");
+    document.getElementById("btnMobileDrawer").classList.toggle("hidden", viewName !== "workspace");
+    closeMobileDrawers();
     hideLibraryDropdown();
   }
 
@@ -367,6 +471,13 @@
   }
 
   async function promptOpenScore(targetMode = "practice") {
+    pendingOpenMode = targetMode;
+    if (isRemoteOrMobile()) {
+      const picker = document.getElementById("mobileFileInput");
+      picker.value = "";
+      picker.click();
+      return;
+    }
     const res = await api("/api/dialog/open", { method: "POST", body: { kind: "score" } });
     if (res.path) await openScorePath(res.path, targetMode);
   }
@@ -441,6 +552,13 @@
     const pCount = sheet.pages.length;
     document.getElementById("docMeta").textContent = `${pCount} ${pCount === 1 ? "page" : "pages"}, ${sheet.note_count} notes`;
     document.getElementById("btnSaveMusicXml").disabled = false;
+    document.getElementById("btnMobSaveXml").disabled = false;
+
+    if (window.innerWidth <= 860 && sheet.pages?.[0]?.width) {
+      const avail = Math.max(240, window.innerWidth - 24);
+      state.zoom = Math.max(0.32, Math.min(1.0, Math.round((avail / sheet.pages[0].width) * 20) / 20));
+      document.getElementById("btnZoomReset").textContent = `${Math.round(state.zoom * 100)}%`;
+    }
 
     renderScorePages();
     renderLibrary();
@@ -552,10 +670,12 @@
   }
 
   function setZoom(nextZoom) {
-    const clamped = Math.max(0.5, Math.min(2.5, Math.round(nextZoom * 20) / 20));
+    const clamped = Math.max(0.3, Math.min(2.5, Math.round(nextZoom * 20) / 20));
     if (clamped === state.zoom) return;
     state.zoom = clamped;
     document.getElementById("btnZoomReset").textContent = `${Math.round(clamped * 100)}%`;
+    const mobReset = document.getElementById("btnMobZoomReset");
+    if (mobReset) mobReset.textContent = `${Math.round(clamped * 100)}%`;
     if (!state.sheet) return;
     document.querySelectorAll(".score-page-card").forEach((card, idx) => {
       const page = state.sheet.pages[idx];
@@ -795,12 +915,17 @@
   function bindPianoKeyPointer(el, midi) {
     el.addEventListener("pointerdown", (e) => {
       e.preventDefault();
-      el.setPointerCapture(e.pointerId);
+      try { el.setPointerCapture(e.pointerId); } catch (_) {}
       handleComposeNote("note_on", midi, 95);
     });
     const up = () => handleComposeNote("note_off", midi, 0);
     el.addEventListener("pointerup", up);
     el.addEventListener("pointercancel", up);
+  }
+
+  function shiftOctave(delta) {
+    state.composeOctaveShift = Math.max(-36, Math.min(36, state.composeOctaveShift + delta));
+    buildComposeKeyboard();
   }
 
   async function refreshComposeDevices() {
@@ -993,6 +1118,8 @@
       if (e.ctrlKey && e.key === ",") { e.preventDefault(); setView("settings"); return; }
       if (e.key === "Escape") {
         if (confirmResolver) { closeConfirmDialog(false); return; }
+        closeMobileDrawers();
+        document.getElementById("mobileModal").classList.add("hidden");
         hideLibraryDropdown();
         document.getElementById("infoModal").classList.add("hidden");
         return;
@@ -1089,6 +1216,102 @@
     document.getElementById("btnLogo").addEventListener("click", () => setView("home"));
     document.getElementById("btnHome").addEventListener("click", () => setView("home"));
     document.getElementById("btnSettings").addEventListener("click", () => setView("settings"));
+    document.getElementById("btnMobileDrawer").addEventListener("click", toggleMobileDrawer);
+    document.getElementById("drawerBackdrop").addEventListener("click", closeMobileDrawers);
+    document.getElementById("mobileFileInput").addEventListener("change", (e) => {
+      const file = e.target.files?.[0];
+      if (file) uploadDroppedFile(file);
+    });
+
+    // Desktop -> Mobile Access Modal (QR Code + APK Download Mode)
+    const btnMobile = document.getElementById("btnMobile");
+    if (!["127.0.0.1", "localhost", "::1"].includes(window.location.hostname)) {
+      btnMobile.classList.add("hidden");
+    }
+    let lastMobileStatus = null;
+    let mobileQrMode = "app";
+
+    function renderMobileModalStatus(res) {
+      lastMobileStatus = res;
+      const qrBox = document.getElementById("mobileQrBox");
+      const urlInput = document.getElementById("mobileUrlText");
+      const httpsBtn = document.getElementById("btnMobileHttps");
+      const tip = document.getElementById("mobileInstallTip");
+      const hasHttps = Boolean(res.https_url);
+
+      if (mobileQrMode === "apk") {
+        if (res.apk_ready && res.apk_url) {
+          urlInput.value = res.apk_url;
+          qrBox.innerHTML = res.apk_qr_svg || "";
+          tip.textContent = "Scan this QR code on Android to directly download and install Cantatio.apk.";
+        } else {
+          urlInput.value = "Project/assets/Cantatio.apk not found yet";
+          qrBox.innerHTML = `<span class="muted tiny" style="text-align:center;padding:8px">Push to GitHub → Actions → Build Cantatio Android APK → place Cantatio.apk in Project/assets/</span>`;
+          tip.textContent = "Once Cantatio.apk is placed in Project/assets/Cantatio.apk, this QR will directly download the APK to Android.";
+        }
+      } else {
+        urlInput.value = res.url || "";
+        qrBox.innerHTML = res.qr_svg || "";
+        tip.textContent = "Scan on Android or iOS to connect. In Cantatio Android APK, enter this URL once to link.";
+      }
+
+      document.getElementById("mobileServerBadge").textContent = hasHttps ? "HTTPS Active (4G/5G)" : "Active on Wi-Fi";
+      httpsBtn.textContent = hasHttps ? "Switch back to local Wi-Fi link" : "Enable HTTPS link (1-tap Install App & 4G/5G)";
+      httpsBtn.dataset.httpsActive = hasHttps ? "1" : "0";
+    }
+
+    document.querySelectorAll("#mobileQrMode .seg-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        document.querySelectorAll("#mobileQrMode .seg-btn").forEach((x) => x.classList.remove("active"));
+        b.classList.add("active");
+        mobileQrMode = b.dataset.qrmode;
+        if (lastMobileStatus) renderMobileModalStatus(lastMobileStatus);
+      });
+    });
+
+    btnMobile.addEventListener("click", async () => {
+      const modal = document.getElementById("mobileModal");
+      document.getElementById("mobileQrBox").innerHTML = `<span class="muted small">Starting...</span>`;
+      document.getElementById("mobileUrlText").value = "Starting mobile server...";
+      modal.classList.remove("hidden");
+      const res = await api("/api/mobile/start", { method: "POST", body: { port: 8765 } });
+      if (res.error) { toast(res.error, "error"); return; }
+      renderMobileModalStatus(res);
+    });
+    document.getElementById("btnMobileHttps").addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      const isHttps = btn.dataset.httpsActive === "1";
+      btn.disabled = true;
+      btn.textContent = isHttps ? "Stopping HTTPS link..." : "Creating secure HTTPS link...";
+      try {
+        const res = await api(isHttps ? "/api/mobile/tunnel/stop" : "/api/mobile/tunnel/start", { method: "POST", body: {} });
+        if (res.error) {
+          toast(res.error, "error");
+          btn.textContent = "Enable HTTPS link (1-tap Install App & 4G/5G)";
+          return;
+        }
+        renderMobileModalStatus(res);
+        if (res.https_url) toast("HTTPS link ready!", "success");
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    document.getElementById("btnMobileClose").addEventListener("click", () =>
+      document.getElementById("mobileModal").classList.add("hidden")
+    );
+    document.getElementById("mobileModal").addEventListener("click", (e) => {
+      if (e.target.id === "mobileModal") e.target.classList.add("hidden");
+    });
+    document.getElementById("btnCopyMobileUrl").addEventListener("click", async () => {
+      const val = document.getElementById("mobileUrlText").value;
+      try { await navigator.clipboard.writeText(val); toast("Mobile link copied!", "success"); }
+      catch (_) { document.getElementById("mobileUrlText").select(); document.execCommand("copy"); toast("Copied!", "success"); }
+    });
+    document.getElementById("btnMobileStop").addEventListener("click", async () => {
+      await api("/api/mobile/stop", { method: "POST", body: {} });
+      document.getElementById("mobileModal").classList.add("hidden");
+      toast("Mobile Wi-Fi access turned off.");
+    });
     document.getElementById("btnInfo").addEventListener("click", () => document.getElementById("infoModal").classList.remove("hidden"));
     document.getElementById("btnInfoClose").addEventListener("click", () => document.getElementById("infoModal").classList.add("hidden"));
     document.getElementById("infoModal").addEventListener("click", (e) => {
@@ -1117,17 +1340,38 @@
       setWorkspaceMode("compose");
     });
 
-    document.getElementById("btnZoomIn").addEventListener("click", () => setZoom(state.zoom + 0.15));
-    document.getElementById("btnZoomOut").addEventListener("click", () => setZoom(state.zoom - 0.15));
-    document.getElementById("btnZoomReset").addEventListener("click", () => setZoom(1.0));
-    document.getElementById("btnSaveMusicXml").addEventListener("click", async () => {
+    const triggerScoreSave = async () => {
+      if (isRemoteOrMobile()) {
+        window.location.href = "/api/score/download";
+        return;
+      }
       const res = await api("/api/score/save", { method: "POST", body: {} });
       if (res.error) toast(res.error, "error");
       else if (res.saved) {
         toast(`Saved MusicXML to ${res.saved}`, "success");
         if (res.library) { state.library = res.library; renderLibrary(); }
       }
+    };
+
+    document.getElementById("btnZoomIn").addEventListener("click", () => setZoom(state.zoom + 0.15));
+    document.getElementById("btnZoomOut").addEventListener("click", () => setZoom(state.zoom - 0.15));
+    document.getElementById("btnZoomReset").addEventListener("click", () => setZoom(1.0));
+    document.getElementById("btnSaveMusicXml").addEventListener("click", triggerScoreSave);
+
+    document.getElementById("btnMobZoomIn").addEventListener("click", () => setZoom(state.zoom + 0.12));
+    document.getElementById("btnMobZoomOut").addEventListener("click", () => setZoom(state.zoom - 0.12));
+    document.getElementById("btnMobZoomReset").addEventListener("click", () => {
+      if (state.sheet?.pages?.[0]?.width) {
+        setZoom((window.innerWidth - 24) / state.sheet.pages[0].width);
+      } else {
+        setZoom(1.0);
+      }
     });
+    document.getElementById("btnMobSaveXml").addEventListener("click", triggerScoreSave);
+    document.getElementById("btnOctaveDown").addEventListener("click", () => shiftOctave(-12));
+    document.getElementById("btnOctaveUp").addEventListener("click", () => shiftOctave(12));
+    document.getElementById("btnFallingStart").addEventListener("click", closeMobileDrawers);
+    document.getElementById("btnMatchStart").addEventListener("click", closeMobileDrawers);
 
     document.querySelectorAll("#practiceInputToggle .seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1186,6 +1430,26 @@
       if (!state.composeNotes.length) { toast("Record at least one note before saving.", "error"); return; }
       const bpm = parseFloat(document.getElementById("composeBpm").value) || 100;
       const title = document.getElementById("composeTitle").value.trim() || "Piano recording";
+      if (isRemoteOrMobile()) {
+        // Also save to host library & download .musicxml directly to the mobile device!
+        await api("/api/compose/save", {
+          method: "POST", body: { notes: state.composeNotes, bpm, title, ask_path: false },
+        });
+        const resp = await fetch("/api/compose/download", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ notes: state.composeNotes, bpm, title }),
+        });
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${title.replace(/[<>:"/\\|?*]+/g, "_")}.musicxml`;
+        a.click();
+        URL.revokeObjectURL(url);
+        toast("MusicXML downloaded to your device!", "success");
+        return;
+      }
       const res = await api("/api/compose/save", {
         method: "POST", body: { notes: state.composeNotes, bpm, title, ask_path: true },
       });
@@ -1215,6 +1479,7 @@
 
   async function init() {
     bindControls();
+    setupPwaInstall();
     setupGlobalEvents();
     buildComposeKeyboard();
     connectEvents();
