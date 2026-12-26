@@ -880,11 +880,15 @@
   function buildComposeKeyboard() {
     const dock = document.getElementById("composePianoKeys");
     dock.innerHTML = "";
-    const base = 60 + state.composeOctaveShift;
-    document.getElementById("composeOctaveLabel").textContent = pitchName(base);
+    // Show an octave on either side of middle C without moving the A–K shortcuts.
+    const middle = 60 + state.composeOctaveShift;
+    const base = middle - 12;
+    document.getElementById("composeOctaveLabel").textContent = pitchName(middle);
 
     const whiteOffsets = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23, 24];
-    const keyHintByOffset = { 0: "A", 1: "W", 2: "S", 3: "E", 4: "D", 5: "F", 6: "T", 7: "G", 8: "Y", 9: "H", 10: "U", 11: "J", 12: "K" };
+    const keyHintByOffset = Object.fromEntries(Object.entries(KEY_TO_MIDI).map(
+      ([key, note]) => [note + state.composeOctaveShift - base, key.toUpperCase()]
+    ));
     const blackAfterWhite = { 0: 1, 1: 3, 3: 6, 4: 8, 5: 10, 7: 13, 8: 15, 10: 18, 11: 20, 12: 22 };
 
     const totalW = whiteOffsets.length;
@@ -956,11 +960,15 @@
     syncComposeMetronome();
   }
 
+  function composeBpm() {
+    return Math.max(30, Math.min(300, parseFloat(document.getElementById("composeBpm").value) || 100));
+  }
+
   async function stopComposeRecording() {
     if (!state.composeRecording) return;
     const now = performance.now() / 1000;
     for (const [pitch, startRel] of state.composeHeld.entries()) {
-      state.composeNotes.push([pitch, startRel, Math.max(startRel + 0.08, now - state.composeOrigin)]);
+      state.composeNotes.push([pitch, startRel, now - state.composeOrigin]);
     }
     state.composeHeld.clear();
     state.composeRecording = false;
@@ -973,7 +981,7 @@
     }
 
     document.getElementById("composeStatus").textContent = "Engraving your composition...";
-    const bpm = parseFloat(document.getElementById("composeBpm").value) || 100;
+    const bpm = composeBpm();
     const title = document.getElementById("composeTitle").value.trim() || "Piano recording";
     const res = await api("/api/compose/engrave", {
       method: "POST",
@@ -994,7 +1002,7 @@
   function syncComposeMetronome() {
     stopComposeMetronome();
     if (!document.getElementById("chkComposeMetro").checked) return;
-    const bpm = Math.max(30, Math.min(300, parseFloat(document.getElementById("composeBpm").value) || 100));
+    const bpm = composeBpm();
     let beat = 0;
     synth.playClick(0.45, true);
     state.composeMetroTimer = setInterval(() => {
@@ -1025,7 +1033,7 @@
       if (state.composeRecording && state.composeHeld.has(pitch)) {
         const startRel = state.composeHeld.get(pitch);
         state.composeHeld.delete(pitch);
-        state.composeNotes.push([pitch, startRel, Math.max(startRel + 0.08, performance.now() / 1000 - state.composeOrigin)]);
+        state.composeNotes.push([pitch, startRel, performance.now() / 1000 - state.composeOrigin]);
         document.getElementById("composeNoteCount").textContent = `${state.composeNotes.length} notes`;
       }
     }
@@ -1428,7 +1436,7 @@
     document.getElementById("btnComposeSave").addEventListener("click", async () => {
       if (state.composeRecording) await stopComposeRecording();
       if (!state.composeNotes.length) { toast("Record at least one note before saving.", "error"); return; }
-      const bpm = parseFloat(document.getElementById("composeBpm").value) || 100;
+      const bpm = composeBpm();
       const title = document.getElementById("composeTitle").value.trim() || "Piano recording";
       if (isRemoteOrMobile()) {
         // Also save to host library & download .musicxml directly to the mobile device!

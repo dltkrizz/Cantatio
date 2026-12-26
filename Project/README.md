@@ -38,9 +38,17 @@ switch it while playing. Score tracking and recording continue in silence.
 
 ### Falling notes
 
-Open a score and select **Falling notes** in the sidebar. Enter a BPM (quarter
-notes per minute), select your MIDI keyboard, and press **Start**. After four
-count-in clicks the printed score and piano roll advance at the selected tempo.
+Open a score and select **Falling notes**. Enter a BPM (quarter notes per
+minute), select your MIDI keyboard, and press **Start**. The default **Score
+meter** setting counts in one measure, then follows each time signature.
+In 3/4 it clicks three quarter notes per bar. In 6/8 it clicks six eighth
+notes. A higher click marks the downbeat. Choosing a fixed note value overrides
+the click spacing while keeping accents on the barlines.
+
+Falling notes follows MusicXML repeat barlines, repeat counts and numbered
+endings. The cursor returns to the printed passage while the piano roll,
+backing track and scoring continue through each pass. D.C., D.S., Fine and
+Coda jumps use the playback directions encoded in MusicXML.
 Play when each bar reaches its key. Adjust **Metronome volume** while playing,
 or move it fully left to mute the clicks. **Play piano sound** controls the
 keyboard sound separately.
@@ -98,7 +106,10 @@ Open **Piano** from the left sidebar and choose a tempo. Select a keyboard under
 **MIDI input** and play a note to start the take, or press **Record** to start the
 playhead before playing. Notes appear on the score as you play. Press
 **Stop recording** to engrave the take. **Save MusicXML** exports the notes, chords, and
-rests. Recording snaps note timing to a sixteenth-note grid in 4/4.
+rests. **Compose Music** puts notes below middle C (MIDI 60) on the bass staff
+and the rest on the treble staff. Press **Z** to move the computer keyboard
+down an octave and **X** to move it up. Both key presses and releases snap to
+the nearest sixteenth note in 4/4. A short tap lasts at least one sixteenth.
 In the matching preview, the wheel scrolls time and **Shift+wheel** scrolls pitch.
 Manual scrolling switches off **Follow position**; re-enable it to follow the cursor.
 
@@ -133,5 +144,7 @@ Regression checks (including a generated MIDI performance matched to the sample 
 cd Project
 .venv312/Scripts/python.exe -m unittest test_matching -v
 .venv312/Scripts/python.exe -m unittest test_sheet -v
+.venv312/Scripts/python.exe -m unittest test_piano test_score_playback test_web -v
+node --test test_falling.js
 .venv312/Scripts/python.exe -m unittest test_loading -v
 ```

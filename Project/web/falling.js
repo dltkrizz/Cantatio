@@ -134,11 +134,18 @@
   }
 
   class RhythmPerformance {
-    constructor(notes, endQuarter, bpm, quartersPerBeat = 1, toleranceMs = 140) {
+    constructor(notes, endQuarter, bpm, quartersPerBeat, toleranceMs, bars) {
       this.perfectWindow = 0.05;
       this.goodWindow = toleranceMs / 1000;
       this.secondsPerQuarter = 60 / bpm;
-      this.period = this.secondsPerQuarter * quartersPerBeat;
+      this.bars = bars;
+      this.barIndex = 0;
+      this.endQuarter = endQuarter;
+      this.beatUnit = quartersPerBeat;
+      const first = bars[0];
+      const unit = quartersPerBeat || 4 / first.beat_type;
+      this.period = this.secondsPerQuarter * unit;
+      this.countIn = Math.ceil(first.beats * 4 / first.beat_type / unit);
 
       const durations = new Map();
       for (const [q, d, p] of notes) {
@@ -160,6 +167,29 @@
       this.counts = { Perfect: 0, Good: 0, Miss: 0 };
       this.wrongAt = new Map();
       this.expired = 0;
+    }
+
+    positionAt(now) {
+      if (now < 0) {
+        const beat = Math.floor(now / this.period);
+        return { written: 0, click: beat * this.period, accent: beat === -this.countIn };
+      }
+      const q = now / this.secondsPerQuarter;
+      while (this.barIndex + 1 < this.bars.length && this.bars[this.barIndex + 1].start <= q + 1e-9) {
+        this.barIndex++;
+      }
+      const bar = this.bars[this.barIndex];
+      const end = this.bars[this.barIndex + 1]?.start ?? this.endQuarter;
+      const step = this.beatUnit || 4 / bar.beat_type;
+      // Count a partial opening bar back from the first full downbeat.
+      const offset = bar.pickup ? (end - bar.start) % step : 0;
+      const beat = Math.floor((q - bar.start - offset + 1e-9) / step);
+      const click = bar.start + offset + beat * step;
+      return {
+        written: bar.written + q - bar.start,
+        click: beat >= 0 && click < end - 1e-9 ? click * this.secondsPerQuarter : -Infinity,
+        accent: beat === 0 && !bar.pickup,
+      };
     }
 
     expire(now) {
@@ -231,7 +261,6 @@
       this.originSec = 0;
       this.held = new Set();
       this.feedback = [];
-      this.lastBeatTriggered = -999;
       this.guideIndex = 0;
       this.currentSystemIndex = -1;
       this.keyLayout = new Map();
@@ -352,9 +381,9 @@
 
       const notes = sheet.practice?.notes || [];
       let low = 21, high = 108;
-      if (notes.length) {
-        low = Math.min(21, ...notes.map((n) => n[2]));
-        high = Math.max(108, ...notes.map((n) => n[2]));
+      for (const [, , pitch] of notes) {
+        low = Math.min(low, pitch);
+        high = Math.max(high, pitch);
       }
       const startP = low - (BLACK_PC.has(((low % 12) + 12) % 12) ? 1 : 0);
       const endP = high + (BLACK_PC.has(((high % 12) + 12) % 12) ? 1 : 0);
@@ -476,7 +505,7 @@
         svgEl.style.transform = `translate3d(${offsetX - cropL * scale}px, ${offsetY - cropT * scale}px, 0) scale(${scale})`;
       }
 
-      const endQ = clamped + 1 < systems.length ? systems[clamped + 1].start : this.sheet.practice.end;
+      const endQ = clamped + 1 < systems.length ? systems[clamped + 1].start : this.sheet.practice.written_end;
       const anchorMap = new Map(sys.anchors || []);
       if (!anchorMap.has(endQ)) anchorMap.set(endQ, x2);
       const sortedAnchors = Array.from(anchorMap.entries()).sort((a, b) => a[0] - b[0]);
@@ -521,7 +550,7 @@
         this.elStatus.textContent = "Enter a BPM from 20 to 400.";
         return;
       }
-      const beatUnit = parseFloat(this.elBeatUnit.value) || 1;
+      const beatUnit = parseFloat(this.elBeatUnit.value) || null;
       const tolMs = parseInt(this.elTolerance.value, 10) || 140;
 
       const dev = this.elDevice.value;
@@ -531,11 +560,12 @@
       }
 
       this.synth.ensure();
-      this.game = new RhythmPerformance(this.sheet.practice.notes, this.sheet.practice.end, bpm, beatUnit, tolMs);
-      this.originSec = performance.now() / 1000 + 4 * this.game.period + 0.12;
+      const { notes, end, bars } = this.sheet.practice;
+      this.game = new RhythmPerformance(notes, end, bpm, beatUnit, tolMs, bars);
+      this.originSec = performance.now() / 1000 + this.game.countIn * this.game.period + 0.12;
       this.held.clear();
       this.feedback = [];
-      this.lastBeatTriggered = -5;
+      this.lastBeatTriggered = -Infinity;
       this.guideIndex = 0;
       this.running = true;
       this.elResults.classList.add("hidden");
@@ -602,10 +632,10 @@
       const now = performance.now() / 1000 - this.originSec;
       const game = this.game;
 
-      const beatIdx = Math.floor(now / game.period);
-      if (beatIdx > this.lastBeatTriggered && beatIdx >= -4 && beatIdx * game.period < game.end) {
-        this.lastBeatTriggered = beatIdx;
-        this.synth.playClick(parseFloat(this.elMetroVol.value) || 0, beatIdx % 4 === 0);
+      const position = game.positionAt(now);
+      if (position.click > this.lastBeatTriggered && position.click >= -game.countIn * game.period) {
+        this.lastBeatTriggered = position.click;
+        this.synth.playClick(parseFloat(this.elMetroVol.value) || 0, position.accent);
       }
 
       if (this.elBacking.checked && now >= 0) {
@@ -626,7 +656,7 @@
       this.feedback = this.feedback.filter((f) => now - f.at < 0.6);
 
       if (now < 0) {
-        const count = Math.min(4, Math.max(1, Math.ceil(-now / game.period)));
+        const count = Math.min(game.countIn, Math.max(1, Math.ceil(-now / game.period)));
         this.elCountIn.textContent = String(count);
         this.elCountIn.classList.remove("hidden");
         this.elStatus.textContent = `Count in... ${count}`;
@@ -635,7 +665,7 @@
         this.elStatus.textContent = `Perfect: ${game.counts.Perfect}   •   Good: ${game.counts.Good}   •   Miss: ${game.counts.Miss}`;
       }
 
-      this._updateScoreStripCursor(Math.max(0, now / game.secondsPerQuarter));
+      this._updateScoreStripCursor(position.written);
       this._drawFrame(game, now);
 
       if (now > game.end) { this._finish(game.counts); return; }

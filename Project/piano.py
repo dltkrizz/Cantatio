@@ -1,5 +1,6 @@
 """Playable keyboard, note recording, and MusicXML export."""
 from collections import defaultdict
+from math import floor
 from queue import Empty, SimpleQueue
 from threading import Lock, Thread
 import time
@@ -11,7 +12,9 @@ from ui_components import LocalizedChoices, TempoStepper, pack_status_label
 from keyboard_midi import COMPUTER_KEYBOARD, KEYS, KEY_HINT, SHORTCUT_MASK, ComputerKeyboard
 from midi_follow import pitch_name
 
-MEASURE = 16  # Four quarter-note beats, four ticks per beat.
+TICKS_PER_QUARTER = 4  # One tick is a sixteenth note.
+MEASURE = 4 * TICKS_PER_QUARTER
+MIDDLE_C = 60
 LENGTHS = ((16, "whole", False), (12, "half", True), (8, "half", False),
            (6, "quarter", True), (4, "quarter", False), (3, "eighth", True),
            (2, "eighth", False), (1, "16th", False))
@@ -19,7 +22,25 @@ PITCHES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
 
 def recording_tick(seconds, bpm):
-    return round(seconds * bpm / 15)
+    """Snap to the nearest sixteenth, rounding a half-tick forward."""
+    return max(0, floor(seconds * bpm * TICKS_PER_QUARTER / 60 + .5))
+
+
+def _add_staff_rests(voices):
+    """Write each silent span once, in the first active voice of its staff."""
+    for staff in (1, 2):
+        lanes = [key for key in voices if key[0] == staff]
+        spans = sorted((offset, offset + length) for key in lanes
+                       for offset, length, *_ in voices[key])
+        primary = voices[min(lanes, default=(staff, 0))]
+        covered = 0
+        for start, end in spans + [(MEASURE, MEASURE)]:
+            while covered < start:
+                length, kind, dotted = next(item for item in LENGTHS if item[0] <= start - covered)
+                primary.append((covered, length, kind, dotted, (), False, False))
+                covered += length
+            covered = max(covered, end)
+        primary.sort()
 
 
 def recording_xml(notes, bpm, title="Piano recording"):
@@ -34,15 +55,21 @@ def recording_xml(notes, bpm, title="Piano recording"):
     add(add(root, "work"), "work-title", title)
     add(add(add(root, "part-list"), "score-part", id="P1"), "part-name", "Piano")
     part = add(root, "part", id="P1")
-    chords = defaultdict(set)
+    # Quantize both endpoints on the same grid before grouping chords.
+    releases = {}
     for pitch, start, end in notes:
         onset = recording_tick(start, bpm)
-        release = max(onset + 1, recording_tick(end, bpm))
-        chords[onset, release].add(pitch)
+        key = onset, pitch
+        releases[key] = max(releases.get(key, onset + 1), recording_tick(end, bpm))
+    chords = defaultdict(set)
+    for (onset, pitch), release in releases.items():
+        staff = 1 if pitch >= MIDDLE_C else 2
+        chords[staff, onset, release].add(pitch)
 
     measures = defaultdict(lambda: defaultdict(list))
-    voice_ends = []
-    for (onset, release), pitches in sorted(chords.items()):
+    staff_voices = {1: [], 2: []}
+    for (staff, onset, release), pitches in sorted(chords.items()):
+        voice_ends = staff_voices[staff]
         voice = next((i for i, end in enumerate(voice_ends) if end <= onset), len(voice_ends))
         if voice == len(voice_ends):
             voice_ends.append(release)
@@ -52,70 +79,79 @@ def recording_xml(notes, bpm, title="Piano recording"):
         while tick < release:
             available = min(release - tick, MEASURE - tick % MEASURE)
             length, kind, dotted = next(item for item in LENGTHS if item[0] <= available)
-            measures[tick // MEASURE][voice].append(
+            measures[tick // MEASURE][staff, voice].append(
                 (tick % MEASURE, length, kind, dotted, sorted(pitches), tick > onset, tick + length < release)
             )
             tick += length
 
+    bass_offset = max(1, len(staff_voices[1]))
     for index in range(max(measures, default=0) + 1):
         measure = add(part, "measure", number=str(index + 1))
         if index == 0:
             attributes = add(measure, "attributes")
-            add(attributes, "divisions", 4)
+            add(attributes, "divisions", TICKS_PER_QUARTER)
             meter = add(attributes, "time")
             add(meter, "beats", 4)
             add(meter, "beat-type", 4)
-            clef = add(attributes, "clef")
-            add(clef, "sign", "G")
-            add(clef, "line", 2)
+            add(attributes, "staves", 2)
+            for staff, sign, line in ((1, "G", 2), (2, "F", 4)):
+                clef = add(attributes, "clef", number=str(staff))
+                add(clef, "sign", sign)
+                add(clef, "line", line)
             direction = add(measure, "direction")
             metronome = add(add(direction, "direction-type"), "metronome")
             add(metronome, "beat-unit", "quarter")
             add(metronome, "per-minute", bpm)
+            add(direction, "staff", 1)
             add(direction, "sound", tempo=str(bpm))
 
-        def rests(duration, voice):
-            while duration:
-                length, kind, dotted = next(item for item in LENGTHS if item[0] <= duration)
-                element = add(measure, "note")
-                add(element, "rest")
-                add(element, "duration", length)
-                add(element, "voice", voice + 1)
-                add(element, "type", kind)
-                if dotted:
-                    add(element, "dot")
-                duration -= length
+        def advance(duration, voice, staff):
+            # Another voice already accounts for this time on the staff.
+            if duration:
+                forward = add(measure, "forward")
+                add(forward, "duration", duration)
+                add(forward, "voice", voice)
+                add(forward, "staff", staff)
 
-        for line, (voice, events) in enumerate(sorted((measures[index] or {0: []}).items())):
+        voices = measures[index]
+        _add_staff_rests(voices)
+        for line, ((staff, lane), events) in enumerate(sorted(voices.items())):
+            voice = lane + 1 + (bass_offset if staff == 2 else 0)
             if line:
                 add(add(measure, "backup"), "duration", MEASURE)
             position = 0
             for offset, length, kind, dotted, pitches, tie_in, tie_out in events:
-                rests(offset - position, voice)
-                for chord_index, midi in enumerate(pitches):
+                advance(offset - position, voice, staff)
+                for chord_index, midi in enumerate(pitches or (None,)):
                     note = add(measure, "note")
                     if chord_index:
                         add(note, "chord")
-                    pitch = add(note, "pitch")
-                    name = PITCHES[midi % 12]
-                    add(pitch, "step", name[0])
-                    if "#" in name:
-                        add(pitch, "alter", 1)
-                    add(pitch, "octave", midi // 12 - 1)
+                    if midi is None:
+                        rest = add(note, "rest")
+                        if length == MEASURE:
+                            rest.set("measure", "yes")
+                    else:
+                        pitch = add(note, "pitch")
+                        name = PITCHES[midi % 12]
+                        add(pitch, "step", name[0])
+                        if "#" in name:
+                            add(pitch, "alter", 1)
+                        add(pitch, "octave", midi // 12 - 1)
                     add(note, "duration", length)
                     ties = (["stop"] if tie_in else []) + (["start"] if tie_out else [])
                     for tie in ties:
                         add(note, "tie", type=tie)
-                    add(note, "voice", voice + 1)
+                    add(note, "voice", voice)
                     add(note, "type", kind)
                     if dotted:
                         add(note, "dot")
+                    add(note, "staff", staff)
                     if ties:
                         notations = add(note, "notations")
                         for tie in ties:
                             add(notations, "tied", type=tie)
                 position = offset + length
-            rests(MEASURE - position, voice)
+            advance(MEASURE - position, voice, staff)
     ET.indent(root)
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 

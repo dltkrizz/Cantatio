@@ -1358,7 +1358,7 @@ class MusicApp:
         if self.sidebar in self.sidebar_resize_handles:
             self.sidebar_resize_handles[self.sidebar].pack_forget()
         self.page_host.pack(side="left", fill="both", expand=True)
-        self.document_sidebar.pack(side="right", fill="y")
+        self.document_sidebar.pack(side="right", fill="y", before=self.workspace)
         if self.falling_panel is None or not self.falling_panel.winfo_exists():
             self.workspace_scrollbar.pack(side="right", fill="y")
             self.workspace_viewport.pack(side="left", fill="both", expand=True)
@@ -2429,13 +2429,13 @@ class MusicApp:
         self.draw_live_note(pitch, tick)
 
     def draw_live_note(self, pitch, tick):
-        from piano import PITCHES
+        from piano import MIDDLE_C, PITCHES
 
         scale = self.blank_scale
         x, top = self.live_position(tick)
-        staff = top + (88 if pitch < 60 else 0)
+        staff = top + (88 if pitch < MIDDLE_C else 0)
         step = (0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6)[pitch % 12] + 7 * (pitch // 12)
-        y = staff + ((45 if pitch >= 60 else 33) - step) * 6
+        y = staff + ((45 if pitch >= MIDDLE_C else 33) - step) * 6
         ink = self.COLORS["ink"]
         for line in range(-12, int(y - staff) - 1, -12) if y < staff else range(60, int(y - staff) + 1, 12):
             self.canvas.create_line(x - 10 * scale, (staff + line) * scale,
@@ -2452,7 +2452,10 @@ class MusicApp:
         self.canvas.tag_raise("score_pointer")
 
     def advance_live_piano(self):
-        tick = max(0, monotonic() - self.piano_panel.origin) * self.piano_panel.take_bpm / 15
+        from piano import TICKS_PER_QUARTER
+
+        elapsed = max(0, monotonic() - self.piano_panel.origin)
+        tick = elapsed * self.piano_panel.take_bpm * TICKS_PER_QUARTER / 60
         self.ensure_live_system(tick)
         x, top = self.live_position(tick)
         scale = self.blank_scale

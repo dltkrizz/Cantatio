@@ -13,10 +13,18 @@ class Performance:
     default_tolerance_ms = 140
     timing_tolerances_ms = (60, 80, 100, 140, 180, 220, 260, 300)
 
-    def __init__(self, notes, end_quarter, bpm, quarters_per_beat=1, *, tolerance_ms=default_tolerance_ms):
+    def __init__(self, notes, end_quarter, bpm, quarters_per_beat=None, *,
+                 bars=None, tolerance_ms=default_tolerance_ms):
         self.good_window = tolerance_ms / 1000
         self.seconds_per_quarter = 60 / bpm
-        self.period = self.seconds_per_quarter * quarters_per_beat
+        self.bars = bars or [{"start": 0, "written": 0, "beats": 4, "beat_type": 4}]
+        self.bar_starts = [bar["start"] for bar in self.bars]
+        self.end_quarter = end_quarter
+        self.beat_unit = quarters_per_beat
+        first = self.bars[0]
+        unit = quarters_per_beat or 4 / first["beat_type"]
+        self.period = self.seconds_per_quarter * unit
+        self.count_in = math.ceil(first["beats"] * 4 / first["beat_type"] / unit)
         # Two voices written in unison can be played with one physical key.
         durations = {}
         for quarter, duration, pitch in notes:
@@ -31,6 +39,22 @@ class Performance:
         self.counts = dict.fromkeys(("Perfect", "Good", "Miss"), 0)
         self.wrong_at = Counter()
         self.expired = 0
+
+    def written_quarter(self, now):
+        quarter = max(0, now / self.seconds_per_quarter)
+        bar = self.bars[bisect_right(self.bar_starts, quarter + 1e-9) - 1]
+        return bar["written"] + quarter - bar["start"]
+
+    def clicks(self):
+        for beat in range(-self.count_in, 0):
+            yield beat * self.period, beat == -self.count_in
+        for bar, end in zip(self.bars, self.bar_starts[1:] + [self.end_quarter]):
+            step = self.beat_unit or 4 / bar["beat_type"]
+            start = bar["start"]
+            if bar.get("pickup"):
+                start += (end - start) % step
+            for beat in range(math.ceil((end - start - 1e-9) / step)):
+                yield (start + beat * step) * self.seconds_per_quarter, beat == 0 and not bar.get("pickup")
 
     def expire(self, now):
         feedback = []
@@ -131,12 +155,34 @@ class PracticeSound(PianoSound):
         self.guide_enabled = False
         self.guide_volume = 1.
         self.next_frame = None
+        self.click_track = None
+
+    def start_performance(self, origin, game):
+        self.click_track = [(round(t * self.rate), accent) for t, accent in game.clicks()]
+        self.clock = origin, game.period, game.end
+
+    def _click_tone(self, frequency):
+        import numpy as np
+        t = np.arange(round(.035 * self.rate)) / self.rate
+        return (.42 * np.sin(2 * np.pi * frequency * t) * np.exp(-110 * t)).astype(np.float32)
 
     @cached_property
     def click(self):
-        import numpy as np
-        t = np.arange(round(.035 * self.rate)) / self.rate
-        return (.42 * np.sin(2 * np.pi * 1550 * t) * np.exp(-110 * t)).astype(np.float32)
+        return self._click_tone(1320)
+
+    @cached_property
+    def accent(self):
+        return self._click_tone(1760)
+
+    def _clicks_in_buffer(self, frame, frames, period, end):
+        left = frame - len(self.click) + 1
+        if self.click_track is not None:
+            first = bisect_left(self.click_track, (left,))
+            stop = bisect_left(self.click_track, (frame + frames,), first)
+            return self.click_track[first:stop]
+        # The Compose metronome can run indefinitely without a score.
+        beat = max(0, math.ceil(left / self.rate / period))
+        return [(round(beat * period * self.rate), beat % 4 == 0)] if beat * period < end else []
 
     def mix(self, data, frames, time_info, status):
         import numpy as np
@@ -158,12 +204,11 @@ class PracticeSound(PianoSound):
         mixed = np.frombuffer(audio, dtype=np.float32).copy()
         if guide_active:
             self.guide.mix_into(mixed, frame, guide_gain)
-        start = frame / self.rate
-        beat = max(-4, math.floor((start - len(self.click) / self.rate) / period) + 1)
-        offset = round((beat * period - start) * self.rate)
-        skip = max(0, -offset)
-        first = max(0, offset)
-        length = min(frames - first, len(self.click) - skip)
-        if self.volume and length > 0 and beat * period < end:
-            mixed[first:first + length] += self.click[skip:skip + length] * self.volume
+        if self.volume:
+            for at, accent in self._clicks_in_buffer(frame, frames, period, end):
+                tone = self.accent if accent else self.click
+                skip, first = max(0, frame - at), max(0, at - frame)
+                length = min(frames - first, len(tone) - skip)
+                if length > 0:
+                    mixed[first:first + length] += tone[skip:skip + length] * self.volume
         return np.clip(mixed, -1, 1).tobytes(), flag

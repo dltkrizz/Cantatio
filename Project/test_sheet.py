@@ -1,5 +1,6 @@
 """Regression checks for imported sheet notes and canvas mouse scrolling."""
 from copy import deepcopy
+import gc
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -24,6 +25,8 @@ class SheetTests(unittest.TestCase):
 
     def tearDown(self):
         self.root.destroy()
+        # Release Tk variables on the UI thread before another sheet worker runs.
+        gc.collect()
 
     def test_sample_notes_render_and_wheel_scrolls_editor(self):
         app = MusicApp(self.root)
@@ -61,9 +64,11 @@ class SheetTests(unittest.TestCase):
         panel.tolerance_menu.event_generate("<<ComboboxSelected>>")
         with patch("falling_notes.PracticeSound") as sound:
             sound.return_value.rate = 44100
+            self.assertEqual(panel.beat_unit.get(), "Score meter")
             panel.start()
             self.assertEqual(panel.game.good_window, .220)
             panel.stop()
+        panel.beat_unit.set("Quarter note")
         for code, beat, device, volume in (
             ("zh-TW", "四分音符一拍", "無 MIDI 輸入", "背景音量"),
             ("id", "Not seperempat", "Tanpa input MIDI", "Volume pengiring"),
@@ -200,6 +205,7 @@ class SheetTests(unittest.TestCase):
     def test_vertical_sidebar_and_centered_score_follow_window_size(self):
         import time
         app = MusicApp(self.root)
+        app.enter_editor()
         app.sheet = self.sheet
         app.score_name.set("Nocturne in E flat major, Op. 9 No. 2 - " * 4 + ".mxl")
         for width in (960, 1280):

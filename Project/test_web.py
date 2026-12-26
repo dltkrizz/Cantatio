@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 import urllib.request
+import xml.etree.ElementTree as ET
 
 import cantatio_web
 
@@ -95,6 +96,33 @@ class TestCantatioWeb(unittest.TestCase):
         self.assertEqual(sheet["title"], "Test Melody")
         self.assertIn("<svg", sheet["pages"][0]["svg"])
         self.assertEqual(sheet["note_count"], 4)
+
+    def test_compose_download_matches_engraved_two_hand_take(self):
+        payload = {"notes": [[48, 0, .002], [60, 0, .101], [59, .077, .102]], "bpm": 300}
+        _, res = self._post_json("/api/compose/engrave", payload)
+        sheet = res["sheet"]
+        self.assertEqual(sheet["practice"]["notes"], [[0, .25, 48], [0, .5, 60], [.5, .25, 59]])
+        positions = {p[4]: p[2] for p in sheet["pages"][0]["note_positions"]}
+        self.assertGreater(positions[48], positions[60])
+        request = urllib.request.Request(
+            f"{self.base}/api/compose/download", data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            xml = response.read()
+        self.assertEqual(xml, Path(sheet["score_file"]).read_bytes())
+        root = ET.fromstring(xml)
+        self.assertEqual([n.findtext("staff") for n in root.findall("part/measure/note[pitch]")],
+                         ["1", "2", "2"])
+
+    def test_compose_engraves_no_rests_over_held_notes(self):
+        notes = [[60, 0, 2], [64, .25, .75], [67, .5, 1], [48, 0, 1]]
+        _, res = self._post_json("/api/compose/engrave", {"notes": notes, "bpm": 120})
+        sheet = res["sheet"]
+        svg = ET.fromstring(sheet["pages"][0]["svg"])
+        rests = [e for e in svg.iter() if e.get("class") in {"rest", "mRest"}]
+        self.assertEqual(len(rests), 1)  # Only the final two beats on the bass staff.
+        self.assertEqual(sheet["practice"]["notes"], [[0, 2, 48], [0, 4, 60], [.5, 1, 64], [1, 1, 67]])
 
     def test_practice_mode_computer_keyboard_flow(self):
         sample = Path(__file__).with_name("score.musicxml")

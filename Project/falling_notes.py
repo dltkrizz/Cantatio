@@ -22,7 +22,7 @@ INK = "#121a2b"
 LOW, HIGH = "#b095ff", "#51d5c5"
 GRADE_COLORS = {"Perfect": "#62ead2", "Good": "#ffd075", "Miss": "#ff859a"}
 BLACK = {1, 3, 6, 8, 10}
-QUARTERS_PER_BEAT = {"Half note": 2, "Quarter note": 1, "Eighth note": .5}
+QUARTERS_PER_BEAT = {"Score meter": None, "Half note": 2, "Quarter note": 1, "Eighth note": .5}
 
 
 class ScoreStrip(tk.Canvas):
@@ -127,7 +127,7 @@ class ScoreStrip(tk.Canvas):
                 if index == 0:
                     x1, y1, x2, y2 = system["bounds"]
                     points = dict(system["anchors"])
-                    end = self.starts[i+1] if i+1 < len(self.starts) else self.sheet["practice"]["end"]
+                    end = self.starts[i+1] if i+1 < len(self.starts) else self.sheet["practice"]["written_end"]
                     points.setdefault(end, x2)
                     times = sorted(points)
                     xs = [points[t] for t in times]
@@ -266,7 +266,7 @@ class FallingNotes(tk.Frame):
         self.play_sound = play_sound
         self.port = self.sound = self.game = self.timer = self.result = None
         self.bpm = tk.StringVar(self, str(round(sheet["tempos"][0][1])))
-        self.beat_unit = tk.StringVar(self, "Quarter note")
+        self.beat_unit = tk.StringVar(self, "Score meter")
         self.tolerance = tk.StringVar(self, f"{Performance.default_tolerance_ms} ms")
         self.device = tk.StringVar(self)
         self.volume = tk.DoubleVar(self, .45)
@@ -432,12 +432,13 @@ class FallingNotes(tk.Frame):
         practice = self.sheet["practice"]
         self.game = Performance(practice["notes"], practice["end"], bpm,
                                 QUARTERS_PER_BEAT[self.beat_unit.get()],
+                                bars=practice["bars"],
                                 tolerance_ms=int(self.tolerance.get().split()[0]))
         self.sound.guide = ScoreGuide(self.game.notes, self.sound.rate)
         self.set_background_volume(self.background_volume.get())
         self.toggle_background()
-        self.origin = monotonic() + 4*self.game.period + .10
-        self.sound.clock = self.origin, self.game.period, self.game.end
+        self.origin = monotonic() + self.game.count_in * self.game.period + .10
+        self.sound.start_performance(self.origin, self.game)
         self.held = set()
         self.feedback = []
         self.roll.reset()
@@ -481,9 +482,9 @@ class FallingNotes(tk.Frame):
             self.feedback.append((now, pitch, grade))
         self.feedback = [item for item in self.feedback if now-item[0] < .55]
         self.roll.show(game, now, {p for _, p in self.held}, self.feedback)
-        self.score.show(max(0, now/game.seconds_per_quarter))
+        self.score.show(game.written_quarter(now))
         if now < 0:
-            status_text = f"Count in   {min(4, math.ceil(-now/game.period))}"
+            status_text = f"Count in   {min(game.count_in, math.ceil(-now/game.period))}"
         else:
             status_text = "     ".join(f"{name}  {count}" for name, count in game.counts.items())
         if status_text != getattr(self, "_last_tick_status", None):

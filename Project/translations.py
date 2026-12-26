@@ -74,6 +74,7 @@ LABELS = {
     "Off": ("關閉", "Nonaktif"),
     "Computer keyboard": ("電腦鍵盤", "Keyboard komputer"),
     "No MIDI input": ("無 MIDI 輸入", "Tanpa input MIDI"),
+    "Score meter": ("依樂譜拍號", "Birama partitur"),
     "Half note": ("二分音符一拍", "Not setengah"),
     "Quarter note": ("四分音符一拍", "Not seperempat"),
     "Eighth note": ("八分音符一拍", "Not seperdelapan"),

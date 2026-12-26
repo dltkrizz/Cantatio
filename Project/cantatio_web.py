@@ -53,6 +53,7 @@ from matching_engine import (
 from measure_hover import measure_bounds
 from midi_follow import MidiFollower, pitch_name
 from ornaments import index_ornaments
+from score_playback import score_timing
 from piano import recording_xml
 from score_recognition import SCAN_SUFFIXES, recognize_score
 from sheet_music import PAGE_WIDTH, read_musicxml
@@ -85,42 +86,11 @@ _SHEET_CACHE_LOCK = threading.Lock()
 # Fast Vector SVG Score Loader (skips CPU PNG rasterization completely!)
 # ---------------------------------------------------------------------------
 
-def _extract_svg_sheet(toolkit, *, title: str, ornaments=None, progress=None) -> dict:
+def _extract_svg_sheet(toolkit, score_root, *, title: str, ornaments=None, progress=None) -> dict:
     pages = []
     note_count = 0
-    onsets = {}
-    pitches = {}
-    measure_starts = {}
-    practice_notes = []
+    onsets, pitches, measure_starts, tempos, practice = score_timing(toolkit, score_root, ornaments)
     systems = []
-    tempos = {0.0: 120.0}
-
-    timemap = toolkit.renderToTimemap({"includeMeasures": True})
-    for event in timemap:
-        if "measureOn" in event:
-            measure_starts.setdefault(event["measureOn"], float(event["qstamp"]))
-        if event.get("tempo", 0) > 0:
-            tempos[float(event["qstamp"])] = float(event["tempo"])
-        for note_id in event.get("on", ()):
-            onsets.setdefault(note_id, float(event["qstamp"]))
-
-    for note_id, onset in onsets.items():
-        pitch = toolkit.getMIDIValuesForElement(note_id).get("pitch")
-        if pitch is None:
-            continue
-        pitch = int(pitch)
-        pitches[note_id] = pitch
-        timing = toolkit.getTimesForElement(note_id)
-        duration, unit = timing["qfracDuration"][0]
-        tied, tie_unit = timing["qfracTiedDuration"][0]
-        if tied < 0:
-            continue
-        length = duration / unit + tied / tie_unit
-        ornament = ornaments.get(note_id) if ornaments else None
-        if ornament and length > 0:
-            practice_notes.extend(ornament.attacks(onset, length, pitch))
-        else:
-            practice_notes.append((onset, length, pitch))
 
     total_pages = toolkit.getPageCount()
     measure_number = 0
@@ -212,16 +182,15 @@ def _extract_svg_sheet(toolkit, *, title: str, ornaments=None, progress=None) ->
             progress({"message": f"Ready page {number} of {total_pages}",
                       "completed": number, "total": total_pages})
 
-    practice = {
-        "notes": [[round(q, 5), round(d, 5), int(p)] for q, d, p in sorted(practice_notes)],
-        "systems": systems,
-        "end": float(max((e["qstamp"] for e in timemap), default=0)),
-    }
+    practice["systems"] = systems
+    for key in ("notes", "written_notes"):
+        if key in practice:
+            practice[key] = [[round(q, 5), round(d, 5), int(p)] for q, d, p in practice[key]]
     return {
         "title": title,
         "pages": pages,
         "note_count": note_count,
-        "tempos": sorted(tempos.items()),
+        "tempos": tempos,
         "practice": practice,
     }
 
@@ -266,7 +235,7 @@ def load_svg_sheet_from_xml(xml_data: str, fallback_title: str = "Untitled score
         loaded = toolkit.loadData(xml_data)
         if not loaded or toolkit.getPageCount() < 1:
             raise ValueError("The engraving engine could not read this score. Choose a valid MusicXML or MIDI file.")
-        return _extract_svg_sheet(toolkit, title=title, ornaments=ornaments, progress=progress)
+        return _extract_svg_sheet(toolkit, root, title=title, ornaments=ornaments, progress=progress)
 
 
 def load_svg_sheet(path: str | Path, progress=None) -> dict:
@@ -422,7 +391,8 @@ class InstantMidiPractice:
         self.closed = False
 
         chords_by_q: dict[float, set[int]] = {}
-        for q, _dur, pitch in sheet.get("practice", {}).get("notes", ()):
+        practice = sheet.get("practice", {})
+        for q, _dur, pitch in practice.get("written_notes", practice.get("notes", ())):
             key = round(float(q), 4)
             chords_by_q.setdefault(key, set()).add(int(pitch))
         if not chords_by_q:
@@ -867,7 +837,7 @@ class CantatioState:
 
     def engrave_composition(self, notes: list, bpm: float, title: str = "Piano recording") -> dict:
         tuples = [(int(n[0]), float(n[1]), float(n[2])) for n in notes]
-        xml_bytes = recording_xml(tuples, round(bpm), title=title or "Piano recording")
+        xml_bytes = recording_xml(tuples, bpm, title=title or "Piano recording")
         xml_text = xml_bytes.decode("utf-8")
         sheet = load_svg_sheet_from_xml(xml_text, fallback_title=title or "Piano recording")
         temp_file = self.temp_dir / "latest-composition.musicxml"
@@ -880,7 +850,7 @@ class CantatioState:
 
     def save_composition(self, notes: list, bpm: float, title: str = "Piano recording", *, ask_path: bool = True) -> dict:
         tuples = [(int(n[0]), float(n[1]), float(n[2])) for n in notes]
-        xml_bytes = recording_xml(tuples, round(bpm), title=title or "Piano recording")
+        xml_bytes = recording_xml(tuples, bpm, title=title or "Piano recording")
         safe = re.sub(r'[<>:"/\\|?*]+', "_", (title or "Piano recording").strip()) or "Piano recording"
         if ask_path and sys.platform == "win32":
             chosen = _win32_file_dialog(
@@ -1280,7 +1250,7 @@ def _make_handler(state: CantatioState):
                 elif route == "/api/compose/download":
                     tuples = [(int(n[0]), float(n[1]), float(n[2])) for n in body.get("notes", [])]
                     title = body.get("title", "Piano recording") or "Piano recording"
-                    xml_bytes = recording_xml(tuples, round(float(body.get("bpm", 100))), title=title)
+                    xml_bytes = recording_xml(tuples, float(body.get("bpm", 100)), title=title)
                     safe_name = re.sub(r'[^A-Za-z0-9._ -]+', "_", title.strip()) or "composition"
                     self._send_bytes(
                         200,

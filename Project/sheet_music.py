@@ -13,6 +13,7 @@ from xml.dom import minidom
 import zipfile
 from midi_follow import pitch_name
 from ornaments import index_ornaments
+from score_playback import score_timing
 
 PAGE_WIDTH = 960
 _RASTER_CACHE = OrderedDict()
@@ -44,46 +45,15 @@ def read_musicxml(path):
         document.unlink()
 
 
-def rasterize_pages(toolkit, progress=None, *, include_svg=True, ornaments=None):
+def rasterize_pages(toolkit, score_root, progress=None, *, include_svg=True, ornaments=None):
     import resvg_py
     from PIL import Image
     from fontTools.ttLib import TTFont
 
     pages = []
     note_count = 0
-    onsets = {}
-    pitches = {}
-    measure_starts = {}
-    practice_notes = []
+    onsets, pitches, measure_starts, tempos, practice = score_timing(toolkit, score_root, ornaments)
     systems = []
-    tempos = {0: 120}
-    timemap = toolkit.renderToTimemap({"includeMeasures": True})
-    for event in timemap:
-        if "measureOn" in event:
-            measure_starts.setdefault(event["measureOn"], event["qstamp"])
-        if event.get("tempo", 0) > 0:
-            tempos[event["qstamp"]] = event["tempo"]
-        for note in event.get("on", ()):
-            onsets.setdefault(note, event["qstamp"])
-    # A grace attack can have playback timing even when its small glyph has
-    # no standalone bounding box. Build the roll from events, independently
-    # of which glyphs can be used as cursor anchors.
-    for note, onset in onsets.items():
-        pitch = toolkit.getMIDIValuesForElement(note).get("pitch")
-        if pitch is None:
-            continue
-        pitches[note] = pitch
-        timing = toolkit.getTimesForElement(note)
-        duration, unit = timing["qfracDuration"][0]
-        tied, tie_unit = timing["qfracTiedDuration"][0]
-        if tied < 0:
-            continue
-        length = duration / unit + tied / tie_unit
-        ornament = ornaments.get(note) if ornaments else None
-        if ornament and length > 0:
-            practice_notes.extend(ornament.attacks(onset, length, pitch))
-        else:
-            practice_notes.append((onset, length, pitch))
     with tempfile.TemporaryDirectory() as directory:
         fonts = {}
         measure_number = 0
@@ -159,9 +129,8 @@ def rasterize_pages(toolkit, progress=None, *, include_svg=True, ornaments=None)
             if progress:
                 progress({"message": f"Rendered page {number} of {toolkit.getPageCount()}",
                           "completed": number, "total": toolkit.getPageCount()})
-    practice = {"notes": sorted(practice_notes), "systems": systems,
-                "end": max((e["qstamp"] for e in timemap), default=0)}
-    return pages, note_count, sorted(tempos.items()), practice
+    practice["systems"] = systems
+    return pages, note_count, tempos, practice
 
 
 def load_sheet(path, progress=None, *, include_svg=True):
@@ -212,7 +181,7 @@ def load_sheet(path, progress=None, *, include_svg=True):
     loaded = toolkit.loadData(xml_data)
     if not loaded or toolkit.getPageCount() < 1:
         raise ValueError("The engraving engine could not read this score. Choose a valid MusicXML or MIDI file.")
-    pages, note_count, tempos, practice = rasterize_pages(toolkit, progress, include_svg=include_svg,
+    pages, note_count, tempos, practice = rasterize_pages(toolkit, root, progress, include_svg=include_svg,
                                                          ornaments=ornaments)
     return {"title": title, "pages": pages, "note_count": note_count, "tempos": tempos, "practice": practice}
 
