@@ -23,8 +23,14 @@
     practiceWrong: false,
     practiceMarks: [],
     composeRecording: false,
+    composePaused: false,
     composeOrigin: null,
+    composeElapsed: 0,
+    composeTakeBpm: 100,
     composeNotes: [],
+    composeLiveNotes: [],
+    composeSystems: 4,
+    composeRaf: 0,
     composeHeld: new Map(),
     composeMetroTimer: null,
     composeOctaveShift: 0,
@@ -569,17 +575,358 @@
     return String(str).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const LIVE_MEASURE_TICKS = 16;
+  const LIVE_MEASURES_PER_SYSTEM = 4;
+  const LIVE_SYSTEM_TICKS = LIVE_MEASURE_TICKS * LIVE_MEASURES_PER_SYSTEM;
+  const LIVE_SVG_WIDTH = 860;
+  const LIVE_LEFT_MARGIN = 34;
+  const LIVE_RIGHT_MARGIN = 22;
+  const LIVE_CLEF_PAD = 76;
+  const LIVE_SYSTEM_TOP_START = 28;
+  const LIVE_SYSTEM_HEIGHT = 178;
+  const LIVE_STAFF_GAP = 72;
+  const DIATONIC_STEP = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6];
+  const SHARP_PCS = new Set([1, 3, 6, 8, 10]);
+
+  function svgEl(tag, attrs = {}, textContent = null) {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+    if (textContent !== null) el.textContent = textContent;
+    return el;
+  }
+
+  function composeCurrentElapsed() {
+    if (!state.composeRecording) return state.composeElapsed || 0;
+    if (state.composePaused || state.composeOrigin === null) return state.composeElapsed || 0;
+    return Math.max(0, performance.now() / 1000 - state.composeOrigin);
+  }
+
+  function composeFormatPosition(tick) {
+    const safeTick = Math.max(0, tick);
+    const bar = Math.floor(safeTick / LIVE_MEASURE_TICKS) + 1;
+    const beat = Math.floor((safeTick % LIVE_MEASURE_TICKS) / 4) + 1;
+    return `Bar ${bar} · Beat ${beat}`;
+  }
+
+  function liveTickToXY(tick) {
+    const safeTick = Math.max(0, tick);
+    const sys = Math.floor(safeTick / LIVE_SYSTEM_TICKS);
+    const localTick = safeTick - sys * LIVE_SYSTEM_TICKS;
+    const xStart = LIVE_LEFT_MARGIN + LIVE_CLEF_PAD;
+    const xEnd = LIVE_SVG_WIDTH - LIVE_RIGHT_MARGIN;
+    const musicW = xEnd - xStart;
+    const x = xStart + 12 + (localTick / LIVE_SYSTEM_TICKS) * (musicW - 24);
+    const sysTop = LIVE_SYSTEM_TOP_START + sys * LIVE_SYSTEM_HEIGHT;
+    return { x, sysTop, sys };
+  }
+
+  function buildLiveNoteGroup(entry) {
+    const { x, sysTop } = liveTickToXY(entry.tick);
+    const midi = entry.pitch;
+    const step = DIATONIC_STEP[midi % 12] + 7 * Math.floor(midi / 12);
+    const treble = midi >= 60;
+    const staffTop = treble ? sysTop : sysTop + LIVE_STAFF_GAP;
+    const y = treble
+      ? staffTop + 40 - (step - 37) * 5
+      : staffTop + 40 - (step - 25) * 5;
+    const ink = "#162033";
+
+    const g = svgEl("g", { class: "live-note-pop" });
+
+    // Ledger lines above or below the 5-line staff
+    if (y <= staffTop - 10) {
+      for (let ly = staffTop - 10; ly >= y - 1; ly -= 10) {
+        g.appendChild(svgEl("line", {
+          x1: x - 10, y1: ly, x2: x + 10, y2: ly,
+          stroke: "#475569", "stroke-width": 1.15,
+        }));
+      }
+    } else if (y >= staffTop + 50) {
+      for (let ly = staffTop + 50; ly <= y + 1; ly += 10) {
+        g.appendChild(svgEl("line", {
+          x1: x - 10, y1: ly, x2: x + 10, y2: ly,
+          stroke: "#475569", "stroke-width": 1.15,
+        }));
+      }
+    }
+
+    // Accidental (#)
+    if (SHARP_PCS.has(midi % 12)) {
+      g.appendChild(svgEl("text", {
+        x: x - 13, y: y + 4.5,
+        fill: ink,
+        "font-size": 14,
+        "font-weight": 700,
+        "font-family": "Georgia, 'Times New Roman', serif",
+      }, "♯"));
+    }
+
+    const durTicks = entry.durTicks || 4;
+    const isWhole = durTicks >= 14;
+    const isHalf = !isWhole && durTicks >= 7;
+    const isHollow = isWhole || isHalf;
+    const isDotted = (!isWhole && durTicks >= 11) || (durTicks === 6) || (durTicks === 3);
+    const flags = durTicks <= 1 ? 2 : (durTicks <= 3 ? 1 : 0);
+
+    g.appendChild(svgEl("ellipse", {
+      cx: x, cy: y,
+      rx: isWhole ? 6.4 : 5.5,
+      ry: 4.0,
+      fill: isHollow ? "#ffffff" : ink,
+      stroke: ink,
+      "stroke-width": isHollow ? 1.85 : 1.1,
+      transform: `rotate(-18 ${x} ${y})`,
+    }));
+
+    if (isDotted) {
+      g.appendChild(svgEl("circle", { cx: x + 9.5, cy: y - 1, r: 1.8, fill: ink }));
+    }
+
+    if (!isWhole) {
+      const stemUp = y > staffTop + 20;
+      const sx = stemUp ? x + 4.9 : x - 4.9;
+      const sy2 = stemUp ? y - 30 : y + 30;
+      g.appendChild(svgEl("line", {
+        x1: sx, y1: y, x2: sx, y2: sy2,
+        stroke: ink, "stroke-width": 1.45, "stroke-linecap": "round",
+      }));
+      for (let f = 0; f < flags; f++) {
+        const fy = stemUp ? sy2 + f * 6 : sy2 - f * 6;
+        const d = stemUp
+          ? `M ${sx} ${fy} C ${sx + 5} ${fy + 3}, ${sx + 8} ${fy + 8}, ${sx + 5.5} ${fy + 13}`
+          : `M ${sx} ${fy} C ${sx + 5} ${fy - 3}, ${sx + 8} ${fy - 8}, ${sx + 5.5} ${fy - 13}`;
+        g.appendChild(svgEl("path", {
+          d, fill: "none", stroke: ink, "stroke-width": 1.6, "stroke-linecap": "round",
+        }));
+      }
+    }
+
+    return g;
+  }
+
+  function buildLiveGrandStaffSvg(systemCount) {
+    const height = LIVE_SYSTEM_TOP_START + systemCount * LIVE_SYSTEM_HEIGHT + 24;
+    const svg = svgEl("svg", {
+      id: "liveSheetSvg",
+      class: "live-sheet-svg",
+      viewBox: `0 0 ${LIVE_SVG_WIDTH} ${height}`,
+    });
+
+    const xLeft = LIVE_LEFT_MARGIN;
+    const xStart = LIVE_LEFT_MARGIN + LIVE_CLEF_PAD;
+    const xEnd = LIVE_SVG_WIDTH - LIVE_RIGHT_MARGIN;
+    const musicW = xEnd - xStart;
+    const measureW = musicW / LIVE_MEASURES_PER_SYSTEM;
+
+    const staffLayer = svgEl("g", { id: "liveStaffLayer" });
+    for (let s = 0; s < systemCount; s++) {
+      const sysTop = LIVE_SYSTEM_TOP_START + s * LIVE_SYSTEM_HEIGHT;
+      const bassTop = sysTop + LIVE_STAFF_GAP;
+      const sysBottom = bassTop + 40;
+
+      // Measure number at start of each system
+      staffLayer.appendChild(svgEl("text", {
+        x: xLeft + 2, y: sysTop - 8,
+        fill: "#64748b", "font-size": 10.5, "font-weight": 600,
+        "font-family": "var(--font-ui), sans-serif",
+      }, String(s * LIVE_MEASURES_PER_SYSTEM + 1)));
+
+      // System brace bar on the left
+      staffLayer.appendChild(svgEl("line", {
+        x1: xLeft, y1: sysTop, x2: xLeft, y2: sysBottom,
+        stroke: "#334155", "stroke-width": 2.4,
+      }));
+      // Curved grand-staff brace accent
+      const midY = (sysTop + sysBottom) / 2;
+      staffLayer.appendChild(svgEl("path", {
+        d: `M ${xLeft - 4} ${sysTop} C ${xLeft - 14} ${sysTop + 18}, ${xLeft - 5} ${midY - 8}, ${xLeft - 14} ${midY} C ${xLeft - 5} ${midY + 8}, ${xLeft - 14} ${sysBottom - 18}, ${xLeft - 4} ${sysBottom}`,
+        fill: "none", stroke: "#334155", "stroke-width": 1.7,
+      }));
+
+      // 5 Treble + 5 Bass lines
+      for (let i = 0; i < 5; i++) {
+        staffLayer.appendChild(svgEl("line", {
+          x1: xLeft, y1: sysTop + i * 10, x2: xEnd, y2: sysTop + i * 10,
+          stroke: "#94a3b8", "stroke-width": 1,
+        }));
+        staffLayer.appendChild(svgEl("line", {
+          x1: xLeft, y1: bassTop + i * 10, x2: xEnd, y2: bassTop + i * 10,
+          stroke: "#94a3b8", "stroke-width": 1,
+        }));
+      }
+
+      // Treble & Bass clefs
+      staffLayer.appendChild(svgEl("text", {
+        x: xLeft + 10, y: sysTop + 37,
+        fill: "#1e293b", "font-size": 44,
+        "font-family": "'Segoe UI Symbol', 'Apple Symbols', serif",
+      }, "𝄞"));
+      staffLayer.appendChild(svgEl("text", {
+        x: xLeft + 11, y: bassTop + 34,
+        fill: "#1e293b", "font-size": 34,
+        "font-family": "'Segoe UI Symbol', 'Apple Symbols', serif",
+      }, "𝄢"));
+
+      // 4/4 Time signature on the first system
+      if (s === 0) {
+        const tsX = xLeft + 48;
+        for (const baseY of [sysTop, bassTop]) {
+          staffLayer.appendChild(svgEl("text", {
+            x: tsX, y: baseY + 18, fill: "#1e293b",
+            "font-size": 19, "font-weight": 700, "font-family": "Georgia, serif",
+          }, "4"));
+          staffLayer.appendChild(svgEl("text", {
+            x: tsX, y: baseY + 37, fill: "#1e293b",
+            "font-size": 19, "font-weight": 700, "font-family": "Georgia, serif",
+          }, "4"));
+        }
+      }
+
+      // Subtle beat guides + crisp measure barlines
+      for (let m = 0; m <= LIVE_MEASURES_PER_SYSTEM; m++) {
+        const bx = m === LIVE_MEASURES_PER_SYSTEM ? xEnd : xStart + m * measureW;
+        if (m > 0) {
+          staffLayer.appendChild(svgEl("line", {
+            x1: bx, y1: sysTop, x2: bx, y2: sysBottom,
+            stroke: "#475569", "stroke-width": m === LIVE_MEASURES_PER_SYSTEM ? 1.8 : 1.2,
+          }));
+        }
+        if (m < LIVE_MEASURES_PER_SYSTEM) {
+          for (let b = 1; b < 4; b++) {
+            const gx = xStart + m * measureW + (b / 4) * measureW;
+            staffLayer.appendChild(svgEl("line", {
+              x1: gx, y1: sysTop, x2: gx, y2: sysBottom,
+              stroke: "#e2e8f0", "stroke-width": 1, "stroke-dasharray": "3 4",
+            }));
+          }
+        }
+      }
+    }
+    svg.appendChild(staffLayer);
+
+    // Live playhead layer (behind notes so notes stay crisp)
+    const playhead = svgEl("g", {
+      id: "livePlayhead",
+      class: "live-playhead" + (state.composePaused ? " paused" : ""),
+      style: state.composeRecording ? "" : "display:none",
+    });
+    playhead.appendChild(svgEl("rect", {
+      id: "livePlayheadBand", class: "live-playhead-band",
+      x: xStart, y: LIVE_SYSTEM_TOP_START - 12, width: 16, height: 136, rx: 3,
+    }));
+    playhead.appendChild(svgEl("line", {
+      id: "livePlayheadLine", class: "live-playhead-line",
+      x1: xStart + 8, y1: LIVE_SYSTEM_TOP_START - 12,
+      x2: xStart + 8, y2: LIVE_SYSTEM_TOP_START + 124,
+    }));
+    svg.appendChild(playhead);
+
+    // Live notes layer
+    const notesLayer = svgEl("g", { id: "liveNotesLayer" });
+    for (const entry of state.composeLiveNotes) {
+      const g = buildLiveNoteGroup(entry);
+      entry.groupEl = g;
+      notesLayer.appendChild(g);
+    }
+    svg.appendChild(notesLayer);
+
+    return svg;
+  }
+
+  function updateLivePlayheadVisual(tick, autoScroll = true) {
+    const playhead = document.getElementById("livePlayhead");
+    const band = document.getElementById("livePlayheadBand");
+    const line = document.getElementById("livePlayheadLine");
+    if (!playhead || !band || !line) return;
+    if (!state.composeRecording) {
+      playhead.style.display = "none";
+      return;
+    }
+    playhead.style.display = "";
+    playhead.classList.toggle("paused", state.composePaused);
+    const { x, sysTop } = liveTickToXY(tick);
+    band.setAttribute("x", String(x - 8));
+    band.setAttribute("y", String(sysTop - 12));
+    line.setAttribute("x1", String(x));
+    line.setAttribute("x2", String(x));
+    line.setAttribute("y1", String(sysTop - 12));
+    line.setAttribute("y2", String(sysTop + 124));
+
+    const pill = document.getElementById("blankLivePill");
+    if (pill) {
+      pill.classList.remove("hidden", "recording", "paused");
+      pill.classList.add(state.composePaused ? "paused" : "recording");
+      pill.textContent = `${state.composePaused ? "Paused" : "Recording"} · ${composeFormatPosition(tick)}`;
+    }
+
+    if (autoScroll) {
+      const vp = document.getElementById("scoreViewport");
+      const svg = document.getElementById("liveSheetSvg");
+      if (vp && svg) {
+        const svgRect = svg.getBoundingClientRect();
+        const vpRect = vp.getBoundingClientRect();
+        const vb = svg.viewBox.baseVal;
+        if (vb && vb.height > 0) {
+          const scaleY = svgRect.height / vb.height;
+          const targetTop = (svgRect.top - vpRect.top) + vp.scrollTop + (sysTop + 50) * scaleY;
+          if (targetTop < vp.scrollTop + 40 || targetTop > vp.scrollTop + vp.clientHeight - 70) {
+            vp.scrollTo({ top: Math.max(0, targetTop - vp.clientHeight * 0.35), behavior: "smooth" });
+          }
+        }
+      }
+    }
+  }
+
+  function ensureComposeSystems(tick) {
+    const needed = Math.max(4, Math.floor(Math.max(0, tick) / LIVE_SYSTEM_TICKS) + 2);
+    if (needed > state.composeSystems) {
+      state.composeSystems = needed;
+      renderBlankSheet();
+    }
+  }
+
   function renderBlankSheet() {
     const container = document.getElementById("scorePages");
-    container.innerHTML = `
-      <div class="blank-sheet">
-        <h2>${escapeHtml(document.getElementById("composeTitle").value || "Untitled composition")}</h2>
-        ${Array.from({ length: 5 }, () => `<div class="blank-staff"><span></span><span></span><span></span><span></span><span></span></div>`).join("")}
-      </div>
-    `;
-    document.getElementById("docStateBadge").textContent = "New sheet";
-    document.getElementById("docTitle").textContent = "Untitled score";
-    document.getElementById("docMeta").textContent = "Blank piano sheet";
+    const titleText = document.getElementById("composeTitle")?.value?.trim() || "Untitled composition";
+    const bpm = state.composeRecording ? state.composeTakeBpm : composeBpm();
+
+    const card = document.createElement("div");
+    card.className = "blank-sheet";
+    card.style.width = `${Math.round(860 * state.zoom)}px`;
+
+    const header = document.createElement("div");
+    header.className = "blank-sheet-header";
+    const h2 = document.createElement("h2");
+    h2.id = "blankSheetTitle";
+    h2.textContent = titleText;
+
+    const meta = document.createElement("div");
+    meta.className = "blank-sheet-meta";
+    const tempoSpan = document.createElement("span");
+    tempoSpan.id = "blankSheetTempo";
+    tempoSpan.textContent = `♩ = ${bpm} BPM · 4/4`;
+    const pill = document.createElement("span");
+    pill.id = "blankLivePill";
+    pill.className = "blank-live-pill" + (state.composeRecording ? (state.composePaused ? " paused" : " recording") : " hidden");
+    meta.append(tempoSpan, pill);
+    header.append(h2, meta);
+
+    card.append(header, buildLiveGrandStaffSvg(state.composeSystems));
+    container.innerHTML = "";
+    container.appendChild(card);
+
+    if (state.composeRecording) {
+      const tick = composeCurrentElapsed() * state.composeTakeBpm / 15;
+      updateLivePlayheadVisual(tick, false);
+      document.getElementById("docStateBadge").textContent = state.composePaused ? "Paused" : "Recording";
+      document.getElementById("docTitle").textContent = titleText;
+      document.getElementById("docMeta").textContent = `${bpm} BPM · ${state.composeLiveNotes.length} notes`;
+    } else {
+      document.getElementById("docStateBadge").textContent = "New sheet";
+      document.getElementById("docTitle").textContent = titleText;
+      document.getElementById("docMeta").textContent = `Blank piano sheet · ${bpm} BPM`;
+    }
   }
 
   function renderScorePages() {
@@ -676,7 +1023,11 @@
     document.getElementById("btnZoomReset").textContent = `${Math.round(clamped * 100)}%`;
     const mobReset = document.getElementById("btnMobZoomReset");
     if (mobReset) mobReset.textContent = `${Math.round(clamped * 100)}%`;
-    if (!state.sheet) return;
+    if (!state.sheet) {
+      const blank = document.querySelector(".blank-sheet");
+      if (blank) blank.style.width = `${Math.round(860 * state.zoom)}px`;
+      return;
+    }
     document.querySelectorAll(".score-page-card").forEach((card, idx) => {
       const page = state.sheet.pages[idx];
       if (!page) return;
@@ -949,15 +1300,123 @@
     }
   }
 
+  function syncComposeButtons() {
+    const recBtn = document.getElementById("btnComposeRecord");
+    const pauseBtn = document.getElementById("btnComposePause");
+    const bpmInput = document.getElementById("composeBpm");
+    const bpmDown = document.getElementById("btnComposeBpmDown");
+    const bpmUp = document.getElementById("btnComposeBpmUp");
+
+    if (recBtn) {
+      recBtn.textContent = state.composeRecording ? t("Stop") : t("Record");
+      recBtn.classList.toggle("btn-recording", state.composeRecording);
+      recBtn.classList.toggle("btn-primary", !state.composeRecording);
+    }
+    if (pauseBtn) {
+      pauseBtn.disabled = !state.composeRecording;
+      pauseBtn.textContent = state.composePaused ? "Resume" : "Pause";
+      pauseBtn.classList.toggle("btn-paused", state.composeRecording && state.composePaused);
+      pauseBtn.classList.toggle("btn-secondary", !(state.composeRecording && state.composePaused));
+    }
+    const lockTempo = state.composeRecording;
+    if (bpmInput) bpmInput.disabled = lockTempo;
+    if (bpmDown) bpmDown.disabled = lockTempo;
+    if (bpmUp) bpmUp.disabled = lockTempo;
+  }
+
+  function stopComposePlayheadLoop() {
+    if (state.composeRaf) {
+      cancelAnimationFrame(state.composeRaf);
+      state.composeRaf = 0;
+    }
+  }
+
+  function startComposePlayheadLoop() {
+    stopComposePlayheadLoop();
+    const step = () => {
+      if (!state.composeRecording || state.composePaused) {
+        state.composeRaf = 0;
+        return;
+      }
+      const tick = composeCurrentElapsed() * state.composeTakeBpm / 15;
+      ensureComposeSystems(tick);
+      updateLivePlayheadVisual(tick, true);
+      state.composeRaf = requestAnimationFrame(step);
+    };
+    state.composeRaf = requestAnimationFrame(step);
+  }
+
   function startComposeRecording(nowSec = performance.now() / 1000) {
+    state.sheet = null;
+    state.composeTakeBpm = composeBpm();
     state.composeRecording = true;
+    state.composePaused = false;
     state.composeOrigin = nowSec;
+    state.composeElapsed = 0;
     state.composeNotes = [];
+    state.composeLiveNotes = [];
+    state.composeSystems = 4;
     state.composeHeld.clear();
-    document.getElementById("btnComposeRecord").textContent = "Stop";
-    document.getElementById("composeStatus").textContent = "Recording... play notes, then click Stop to engrave.";
+
+    document.getElementById("topbarScorePill").classList.add("hidden");
+    document.getElementById("btnSaveMusicXml").disabled = true;
+    document.getElementById("btnMobSaveXml").disabled = true;
     document.getElementById("composeNoteCount").textContent = "0 notes";
+    document.getElementById("composeStatus").textContent =
+      `Recording at ${state.composeTakeBpm} BPM — play keys to write notes live!`;
+
+    syncComposeButtons();
+    renderBlankSheet();
+    document.getElementById("scoreViewport")?.scrollTo({ top: 0, behavior: "smooth" });
+    startComposePlayheadLoop();
     syncComposeMetronome();
+  }
+
+  function pauseComposeRecording() {
+    if (!state.composeRecording || state.composePaused) return;
+    const elapsed = composeCurrentElapsed();
+    finalizeHeldComposeNotes(elapsed);
+    state.composeElapsed = elapsed;
+    state.composePaused = true;
+    stopComposePlayheadLoop();
+    stopComposeMetronome();
+
+    const tick = elapsed * state.composeTakeBpm / 15;
+    updateLivePlayheadVisual(tick, false);
+    syncComposeButtons();
+    document.getElementById("docStateBadge").textContent = "Paused";
+    document.getElementById("composeStatus").textContent =
+      `Paused at ${composeFormatPosition(tick)} — click Resume to continue or Stop to finish.`;
+  }
+
+  function resumeComposeRecording() {
+    if (!state.composeRecording || !state.composePaused) return;
+    state.composePaused = false;
+    state.composeOrigin = performance.now() / 1000 - state.composeElapsed;
+    syncComposeButtons();
+    document.getElementById("docStateBadge").textContent = "Recording";
+    document.getElementById("composeStatus").textContent =
+      `Recording resumed at ${state.composeTakeBpm} BPM...`;
+    startComposePlayheadLoop();
+    syncComposeMetronome();
+  }
+
+  function finalizeHeldComposeNotes(endRel) {
+    for (const [pitch, held] of state.composeHeld.entries()) {
+      const end = Math.max(held.startRel + 0.04, endRel);
+      state.composeNotes.push([pitch, held.startRel, end]);
+      if (held.liveEntry) {
+        held.liveEntry.endRel = end;
+        held.liveEntry.durTicks = Math.max(1, Math.round((end - held.startRel) * state.composeTakeBpm / 15));
+        const layer = document.getElementById("liveNotesLayer");
+        if (layer && held.liveEntry.groupEl && held.liveEntry.groupEl.parentNode === layer) {
+          const updated = buildLiveNoteGroup(held.liveEntry);
+          layer.replaceChild(updated, held.liveEntry.groupEl);
+          held.liveEntry.groupEl = updated;
+        }
+      }
+    }
+    state.composeHeld.clear();
   }
 
   function composeBpm() {
@@ -966,22 +1425,24 @@
 
   async function stopComposeRecording() {
     if (!state.composeRecording) return;
-    const now = performance.now() / 1000;
-    for (const [pitch, startRel] of state.composeHeld.entries()) {
-      state.composeNotes.push([pitch, startRel, now - state.composeOrigin]);
-    }
-    state.composeHeld.clear();
+    const endElapsed = composeCurrentElapsed();
+    finalizeHeldComposeNotes(endElapsed);
     state.composeRecording = false;
+    state.composePaused = false;
+    state.composeOrigin = null;
+    stopComposePlayheadLoop();
     stopComposeMetronome();
-    document.getElementById("btnComposeRecord").textContent = t("Record");
+    syncComposeButtons();
+    updateLivePlayheadVisual(0, false);
 
     if (!state.composeNotes.length) {
       document.getElementById("composeStatus").textContent = "No notes recorded yet.";
+      renderBlankSheet();
       return;
     }
 
     document.getElementById("composeStatus").textContent = "Engraving your composition...";
-    const bpm = composeBpm();
+    const bpm = state.composeTakeBpm || composeBpm();
     const title = document.getElementById("composeTitle").value.trim() || "Piano recording";
     const res = await api("/api/compose/engrave", {
       method: "POST",
@@ -993,8 +1454,37 @@
       `Engraved ${state.composeNotes.length} notes! Click Save MusicXML to keep it in your library.`;
   }
 
-  function stopComposeIfActive() {
+  function clearComposeWorkspace(message = "Composition cleared.") {
+    state.composeRecording = false;
+    state.composePaused = false;
+    state.composeOrigin = null;
+    state.composeElapsed = 0;
+    state.composeNotes = [];
+    state.composeLiveNotes = [];
+    state.composeSystems = 4;
+    state.composeHeld.clear();
+    state.sheet = null;
+    stopComposePlayheadLoop();
     stopComposeMetronome();
+    syncComposeButtons();
+    document.getElementById("topbarScorePill").classList.add("hidden");
+    document.getElementById("btnSaveMusicXml").disabled = true;
+    document.getElementById("btnMobSaveXml").disabled = true;
+    document.getElementById("composeNoteCount").textContent = "0 notes";
+    document.getElementById("composeStatus").textContent = message;
+    renderBlankSheet();
+  }
+
+  function stopComposeIfActive() {
+    stopComposePlayheadLoop();
+    stopComposeMetronome();
+    if (state.composeRecording) {
+      state.composeRecording = false;
+      state.composePaused = false;
+      state.composeOrigin = null;
+      state.composeHeld.clear();
+      syncComposeButtons();
+    }
     synth.releaseAll();
     if (state.workspaceMode === "compose") api("/api/midi/close", { method: "POST", body: {} }).catch(() => {});
   }
@@ -1002,13 +1492,15 @@
   function syncComposeMetronome() {
     stopComposeMetronome();
     if (!document.getElementById("chkComposeMetro").checked) return;
-    const bpm = composeBpm();
-    let beat = 0;
-    synth.playClick(0.45, true);
+    if (state.composePaused) return;
+    const bpm = state.composeRecording ? state.composeTakeBpm : composeBpm();
+    const beatDur = 60 / bpm;
+    let beat = state.composeRecording ? Math.floor(composeCurrentElapsed() / beatDur) % 4 : 0;
+    synth.playClick(0.45, beat === 0);
     state.composeMetroTimer = setInterval(() => {
       beat = (beat + 1) % 4;
       synth.playClick(0.45, beat === 0);
-    }, (60 / bpm) * 1000);
+    }, beatDur * 1000);
   }
 
   function stopComposeMetronome() {
@@ -1023,18 +1515,58 @@
     if (type === "note_on" && velocity > 0) {
       if (keyEl) keyEl.classList.add("active");
       if (document.getElementById("chkComposeSound").checked) synth.press(pitch, velocity / 127);
-      const now = performance.now() / 1000;
-      if (!state.composeRecording) startComposeRecording(now);
-      state.composeHeld.set(pitch, now - state.composeOrigin);
-      document.getElementById("composeStatus").textContent = `Recording • Last note: ${pitchName(pitch)}`;
+
+      if (!state.composeRecording) {
+        document.getElementById("composeStatus").textContent =
+          `Preview: ${pitchName(pitch)} — click Record to write onto the sheet.`;
+        return;
+      }
+      if (state.composePaused) {
+        document.getElementById("composeStatus").textContent =
+          `Paused (${pitchName(pitch)} preview) — click Resume to keep recording.`;
+        return;
+      }
+
+      // Already held? ignore duplicate keydown
+      if (state.composeHeld.has(pitch)) return;
+
+      const relSec = composeCurrentElapsed();
+      const tick = relSec * state.composeTakeBpm / 15;
+      ensureComposeSystems(tick);
+
+      const liveEntry = { pitch, tick, startRel: relSec, endRel: null, durTicks: 4, groupEl: null };
+      state.composeLiveNotes.push(liveEntry);
+      const layer = document.getElementById("liveNotesLayer");
+      if (layer) {
+        const g = buildLiveNoteGroup(liveEntry);
+        liveEntry.groupEl = g;
+        layer.appendChild(g);
+      }
+      state.composeHeld.set(pitch, { startRel: relSec, liveEntry });
+
+      const totalCount = state.composeLiveNotes.length;
+      document.getElementById("composeNoteCount").textContent = `${totalCount} ${totalCount === 1 ? "note" : "notes"}`;
+      document.getElementById("docMeta").textContent = `${state.composeTakeBpm} BPM · ${totalCount} ${totalCount === 1 ? "note" : "notes"}`;
+      document.getElementById("composeStatus").textContent =
+        `Recording (${composeFormatPosition(tick)}) • ${pitchName(pitch)}`;
     } else {
       if (keyEl) keyEl.classList.remove("active");
       synth.release(pitch);
-      if (state.composeRecording && state.composeHeld.has(pitch)) {
-        const startRel = state.composeHeld.get(pitch);
+      if (state.composeRecording && !state.composePaused && state.composeHeld.has(pitch)) {
+        const held = state.composeHeld.get(pitch);
         state.composeHeld.delete(pitch);
-        state.composeNotes.push([pitch, startRel, performance.now() / 1000 - state.composeOrigin]);
-        document.getElementById("composeNoteCount").textContent = `${state.composeNotes.length} notes`;
+        const endRel = Math.max(held.startRel + 0.04, composeCurrentElapsed());
+        state.composeNotes.push([pitch, held.startRel, endRel]);
+        if (held.liveEntry) {
+          held.liveEntry.endRel = endRel;
+          held.liveEntry.durTicks = Math.max(1, Math.round((endRel - held.startRel) * state.composeTakeBpm / 15));
+          const layer = document.getElementById("liveNotesLayer");
+          if (layer && held.liveEntry.groupEl && held.liveEntry.groupEl.parentNode === layer) {
+            const updated = buildLiveNoteGroup(held.liveEntry);
+            layer.replaceChild(updated, held.liveEntry.groupEl);
+            held.liveEntry.groupEl = updated;
+          }
+        }
       }
     }
   }
@@ -1335,16 +1867,20 @@
     document.getElementById("btnTrySample").addEventListener("click", () => {
       if (state.library.sample) openScorePath(state.library.sample, "practice");
     });
-    document.getElementById("btnHomeCompose").addEventListener("click", (e) => { e.stopPropagation(); setWorkspaceMode("compose"); });
-    document.getElementById("homeComposeCard").addEventListener("click", () => setWorkspaceMode("compose"));
+    document.getElementById("btnHomeCompose").addEventListener("click", (e) => {
+      e.stopPropagation();
+      clearComposeWorkspace("Blank piano sheet ready. Click Record to begin.");
+      setWorkspaceMode("compose");
+    });
+    document.getElementById("homeComposeCard").addEventListener("click", () => {
+      clearComposeWorkspace("Blank piano sheet ready. Click Record to begin.");
+      setWorkspaceMode("compose");
+    });
 
     document.getElementById("btnPracticeToFalling").addEventListener("click", () => setWorkspaceMode("falling"));
     document.getElementById("btnPracticeOpenScore").addEventListener("click", () => promptOpenScore("practice"));
     document.getElementById("btnComposeNewSheet").addEventListener("click", () => {
-      state.sheet = null;
-      document.getElementById("topbarScorePill").classList.add("hidden");
-      document.getElementById("btnSaveMusicXml").disabled = true;
-      renderBlankSheet();
+      clearComposeWorkspace("Blank piano sheet ready. Click Record to begin.");
       setWorkspaceMode("compose");
     });
 
@@ -1405,27 +1941,44 @@
     document.getElementById("btnFallDone").addEventListener("click", () => setWorkspaceMode("practice"));
     document.getElementById("btnFallToPractice").addEventListener("click", () => setWorkspaceMode("practice"));
 
+    document.getElementById("composeTitle").addEventListener("input", () => {
+      const titleEl = document.getElementById("blankSheetTitle");
+      if (titleEl) {
+        const tVal = document.getElementById("composeTitle").value.trim() || "Untitled composition";
+        titleEl.textContent = tVal;
+        if (!state.sheet) document.getElementById("docTitle").textContent = tVal;
+      }
+    });
+    const updateIdleComposeTempo = () => {
+      if (!state.composeRecording && !state.sheet) {
+        const tempoEl = document.getElementById("blankSheetTempo");
+        if (tempoEl) tempoEl.textContent = `♩ = ${composeBpm()} BPM · 4/4`;
+        document.getElementById("docMeta").textContent = `Blank piano sheet · ${composeBpm()} BPM`;
+      }
+      if (state.composeMetroTimer) syncComposeMetronome();
+    };
+    document.getElementById("composeBpm").addEventListener("change", updateIdleComposeTempo);
     document.getElementById("btnComposeBpmDown").addEventListener("click", () => {
       const el = document.getElementById("composeBpm");
       el.value = String(Math.max(30, (parseInt(el.value, 10) || 100) - 5));
-      if (state.composeMetroTimer) syncComposeMetronome();
+      updateIdleComposeTempo();
     });
     document.getElementById("btnComposeBpmUp").addEventListener("click", () => {
       const el = document.getElementById("composeBpm");
       el.value = String(Math.min(300, (parseInt(el.value, 10) || 100) + 5));
-      if (state.composeMetroTimer) syncComposeMetronome();
+      updateIdleComposeTempo();
     });
     document.getElementById("btnComposeRecord").addEventListener("click", () => {
       if (state.composeRecording) stopComposeRecording();
-      else startComposeRecording();
+      else { closeMobileDrawers(); startComposeRecording(); }
+    });
+    document.getElementById("btnComposePause").addEventListener("click", () => {
+      if (!state.composeRecording) return;
+      if (state.composePaused) { closeMobileDrawers(); resumeComposeRecording(); }
+      else pauseComposeRecording();
     });
     document.getElementById("btnComposeClear").addEventListener("click", () => {
-      state.composeRecording = false; state.composeNotes = []; state.composeHeld.clear();
-      stopComposeMetronome();
-      document.getElementById("btnComposeRecord").textContent = t("Record");
-      document.getElementById("composeNoteCount").textContent = "0 notes";
-      document.getElementById("composeStatus").textContent = "Composition cleared.";
-      renderBlankSheet();
+      clearComposeWorkspace("Composition cleared. Click Record to start a new take.");
     });
     document.getElementById("btnComposeRefresh").addEventListener("click", refreshComposeDevices);
     document.getElementById("composeDevice").addEventListener("change", async (e) => {

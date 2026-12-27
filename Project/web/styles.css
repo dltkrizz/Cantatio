@@ -785,25 +785,111 @@ p { margin: 0; }
   transform: translate(-50%, -100%); pointer-events: none; z-index: 6;
 }
 
-/* Editorial Blank Piano Sheet */
+/* Editorial Live Blank Piano Sheet */
 .blank-sheet {
-  width: 780px; max-width: 92%; background: #ffffff;
+  width: 860px;
+  max-width: 96%;
+  background: #ffffff;
   border-radius: var(--radius-sheet);
-  padding: 50px 56px 64px;
+  padding: 36px 40px 44px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14), 0 18px 40px -12px rgba(0, 0, 0, 0.30);
   color: #162033;
-}
-.blank-sheet h2 { text-align: center; margin-bottom: 38px; font-size: 1.5em; }
-.blank-staff {
-  margin-bottom: 40px;
   position: relative;
+}
+.blank-sheet-header {
   display: flex;
   flex-direction: column;
-  gap: 9px;
-  border-left: 2px solid #475569;
-  border-right: 2px solid #475569;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 18px;
 }
-.blank-staff span { height: 1px; background: #94a3b8; display: block; }
+.blank-sheet h2 {
+  text-align: center;
+  margin: 0;
+  font-size: 1.48em;
+  color: #162033;
+}
+.blank-sheet-meta {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 0.84em;
+  color: #475569;
+  font-variant-numeric: tabular-nums;
+}
+.blank-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 99px;
+  font-size: 0.86em;
+  font-weight: 600;
+  background: #eef2ff;
+  color: #3730a3;
+}
+.blank-live-pill.recording {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+.blank-live-pill.recording::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #dc2626;
+  animation: recPulse 1s ease-in-out infinite;
+}
+.blank-live-pill.paused {
+  background: #fef3c7;
+  color: #b45309;
+}
+@keyframes recPulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.8); }
+}
+.live-sheet-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+.live-playhead-band {
+  fill: rgba(59, 130, 246, 0.16);
+  transition: fill 0.15s ease;
+}
+.live-playhead-line {
+  stroke: #2563eb;
+  stroke-width: 2.2;
+  transition: stroke 0.15s ease;
+}
+.live-playhead.paused .live-playhead-band {
+  fill: rgba(245, 158, 11, 0.2);
+}
+.live-playhead.paused .live-playhead-line {
+  stroke: #d97706;
+}
+.live-note-pop {
+  animation: noteAppear 0.13s ease-out;
+}
+@keyframes noteAppear {
+  0% { opacity: 0.3; }
+  100% { opacity: 1; }
+}
+.btn-recording {
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+}
+.btn-recording:hover:not(:disabled) {
+  background: var(--danger-hover);
+}
+.btn-paused {
+  background: var(--compose-bg);
+  color: var(--compose-fg);
+}
+.btn-paused:hover:not(:disabled) {
+  background: var(--compose-hover);
+}
 
 /* Tactile Compose Piano Dock */
 .compose-dock {

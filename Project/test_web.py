@@ -225,6 +225,33 @@ class TestCantatioWeb(unittest.TestCase):
         self.assertIn("image/png", ctype)
         self.assertTrue(body.startswith(b"\x89PNG"))
 
+    def test_compose_live_notation_and_pause_ui(self):
+        status, _, html = self._get("/")
+        self.assertEqual(status, 200)
+        self.assertIn(b'id="btnComposeRecord"', html)
+        self.assertIn(b'id="btnComposePause"', html)
+        status, _, js = self._get("/app.js")
+        self.assertEqual(status, 200)
+        self.assertIn(b"function pauseComposeRecording()", js)
+        self.assertIn(b"function resumeComposeRecording()", js)
+        self.assertIn(b"function buildLiveNoteGroup(", js)
+        self.assertIn(b"function buildLiveGrandStaffSvg(", js)
+
+    def test_score_input_rejects_pdf_and_images_for_now(self):
+        status, _, html = self._get("/")
+        self.assertEqual(status, 200)
+        self.assertIn(b'accept=".mxl,.musicxml,.xml"', html)
+        self.assertNotIn(b"PDF, PNG, JPG", html)
+
+        for fname, raw in (("sample.pdf", b"%PDF-1.4\n"), ("sample.png", b"\x89PNG\r\n\x1a\n")):
+            fake = Path(self.state.temp_dir) / fname
+            fake.write_bytes(raw)
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._post_json("/api/score/open", {"path": str(fake)})
+            self.assertEqual(ctx.exception.code, 400)
+            body = json.loads(ctx.exception.read().decode("utf-8"))
+            self.assertIn("MusicXML", body.get("error", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

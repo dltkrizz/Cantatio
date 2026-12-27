@@ -211,8 +211,9 @@
             </div>
             <div class="control-row">
               <button id="btnComposeRecord" class="btn btn-primary flex-1" data-i18n="Record">Record</button>
-              <button id="btnComposeClear" class="btn btn-sm" title="Clear notes">Clear</button>
+              <button id="btnComposePause" class="btn btn-secondary flex-1" disabled>Pause</button>
             </div>
+            <button id="btnComposeClear" class="btn btn-sm full-w" title="Clear notes">Clear</button>
           </div>
 
           <div class="side-group">
@@ -471,7 +472,7 @@
 
   <!-- Mobile Drawer Backdrop & Native File Input -->
   <div id="drawerBackdrop" class="drawer-backdrop hidden"></div>
-  <input id="mobileFileInput" type="file" class="hidden" accept=".musicxml,.xml,.mxl,.mid,.midi,.pdf,image/*" />
+  <input id="mobileFileInput" type="file" class="hidden" accept=".mxl,.musicxml,.xml" />
 
   <!-- Mobile Access Modal (Desktop -> Phone QR Code) -->
   <div id="mobileModal" class="modal-backdrop hidden">
@@ -553,7 +554,7 @@
       <div class="info-list">
         <div class="info-item">
           <strong data-i18n="Library">Library</strong>
-          <p class="muted small">Open or drag-and-drop MusicXML, MIDI, PDF, or score images. Reopen any score from Recently opened.</p>
+          <p class="muted small">Open or drag-and-drop MusicXML (.mxl, .musicxml, .xml) scores. Reopen any score from Recently opened.</p>
         </div>
         <div class="info-item">
           <strong data-i18n="Practice mode">Practice mode</strong>
@@ -580,7 +581,7 @@
     <div class="drop-box">
       <div class="drop-icon">♪</div>
       <strong>Drop your score file here</strong>
-      <span class="muted">MusicXML, MIDI, PDF, PNG, JPG, WebP, TIFF</span>
+      <span class="muted">MusicXML (.mxl, .musicxml, .xml)</span>
     </div>
   </div>
 

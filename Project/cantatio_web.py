@@ -77,6 +77,8 @@ THEMES = {
     ),
 }
 
+MUSICXML_SUFFIXES = {".musicxml", ".xml", ".mxl"}
+
 _VEROVIO_LOCK = threading.Lock()
 _SHEET_CACHE: OrderedDict[tuple, dict] = OrderedDict()
 _SHEET_CACHE_LOCK = threading.Lock()
@@ -621,39 +623,10 @@ class CantatioState:
             raise FileNotFoundError(f"File not found: {path}")
         suffix = path.suffix.lower()
         if suffix in SCAN_SUFFIXES:
-            self.cancel_scan()
-            cancel_event = threading.Event()
-            self.scan_cancel = cancel_event
+            raise ValueError("PDF and image files are not supported yet. Please open a MusicXML (.mxl, .musicxml, .xml) file.")
 
-            def run_omr():
-                try:
-                    target = self.temp_dir / f"scan-{int(time.time() * 1000)}.musicxml"
-
-                    def on_progress(info):
-                        self.broker.publish("score_progress", info)
-
-                    recognize_score(path, target, on_progress, cancel_event)
-                    if cancel_event.is_set():
-                        return
-                    sheet = load_svg_sheet(target, progress=on_progress)
-                    sheet["source_file"] = str(path)
-                    sheet["recognized"] = True
-                    self.active_score_file = str(target)
-                    self.active_sheet = sheet
-                    self.recognized_xml_path = str(target)
-                    self.remember_score(str(path))
-                    self.broker.publish("score_ready", {"sheet": sheet, "library": self.library_payload()})
-                except InterruptedError:
-                    self.broker.publish("score_cancelled", {})
-                except Exception as exc:
-                    if not cancel_event.is_set():
-                        self.broker.publish("score_error", {"error": error_message(exc)})
-
-            threading.Thread(target=run_omr, daemon=True).start()
-            return {"async": True, "message": f"Recognizing {path.name}..."}
-
-        if suffix not in SCORE_SUFFIXES:
-            raise ValueError("Unsupported file type. Choose MusicXML, MIDI, PDF, or a sheet image.")
+        if suffix not in MUSICXML_SUFFIXES:
+            raise ValueError("Unsupported file type. Please open a MusicXML (.mxl, .musicxml, .xml) file.")
 
         sheet = load_svg_sheet(path)
         sheet["recognized"] = False
@@ -1200,9 +1173,7 @@ def _make_handler(state: CantatioState):
                         chosen = _win32_file_dialog(save=False, title="Choose a performance recording", filters=filters)
                     else:
                         filters = [
-                            ("All supported scores", "*.musicxml;*.xml;*.mxl;*.mid;*.midi;*.pdf;*.png;*.jpg;*.jpeg;*.webp;*.tif;*.tiff;*.bmp"),
-                            ("MusicXML & MIDI", "*.musicxml;*.xml;*.mxl;*.mid;*.midi"),
-                            ("PDF & Score Images", "*.pdf;*.png;*.jpg;*.jpeg;*.webp;*.tif;*.tiff;*.bmp"),
+                            ("MusicXML scores (*.mxl;*.musicxml;*.xml)", "*.mxl;*.musicxml;*.xml"),
                         ]
                         chosen = _win32_file_dialog(save=False, title="Open score", filters=filters)
                     self._send_json(200, {"path": chosen})
